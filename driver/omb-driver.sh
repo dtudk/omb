@@ -7,9 +7,9 @@
 # It works in a 3 step process:
 #
 # 1. Detect whether the user has specified some env-vars:
-#    - OMP_EXE [=$(pwd of script)/omb]
+#    - OMB_EXE [=$(pwd of script)/omb]
 #
-#      Specifies the executable 'omp' from this project.
+#      Specifies the executable 'omb' from this project.
 #
 #    - OMP_PLACES [=cores]
 #
@@ -89,13 +89,50 @@ readonly _prefix_debug="omb-debug:"
 readonly PLACE_PROC_IDS_RE="omp \[([ 0-9]*)\] place_proc_ids[ ]*:[ ]*(.*)"
 
 # Driver for creating comprehensive benchmarks.
-[ -z "$OMB_EXE" ] && OMB_EXE=$(which omb 2>/dev/null)
-[ -z "$OMB_EXE" ] && OMB_EXE=$(dirname $(readlink -f "$0"))/omb
+if [ -z "$OMB_EXE" ]; then
+  OMB_EXE=$(command -v omb 2>/dev/null)
+fi
+if [ -z "$OMB_EXE" ]; then
+  _script_path="${BASH_SOURCE[0]}"
+  while [ -L "$_script_path" ]; do
+    _script_dir="$(cd -P -- "$(dirname -- "$_script_path")" && pwd)"
+    _script_path="$(readlink "$_script_path")"
+    [[ "$_script_path" != /* ]] && _script_path="$_script_dir/$_script_path"
+  done
+  _script_dir="$(cd -P -- "$(dirname -- "$_script_path")" && pwd)"
+  OMB_EXE="${_script_dir}/omb"
+fi
 if [ ! -x "$OMB_EXE" ]; then
   echo >&2 "$_prefix OMB_EXE=$OMB_EXE"
   echo >&2 "$_prefix is not defined or not executable?"
   exit 1
 fi
+
+function print_help() {
+  cat <<EOF
+Usage: $(basename "$0") [DRIVER_OPTIONS] [OMB_OPTIONS...]
+
+Runs 'omb' across all unique combinations of thread placements from OMP_PLACES.
+
+Driver options:
+  -Ddomains <spec>      Domain specification used to detect multi-domain places
+                        and default OMP_PLACES (default: cores)
+  -Dcores               Shorthand for -Ddomains cores
+  -Dthreads             Shorthand for -Ddomains threads
+  -Dsingle              Run only the first placement combination and exit
+  -Dwithout-place-info  Do not prepend thread placement columns to output
+  -h, --help            Show this help message and exit
+
+Environment variables:
+  OMB_EXE               Path to the 'omb' executable (default: 'omb' in PATH or script dir)
+  OMP_NUM_THREADS       Number of threads per benchmark run
+  OMP_PLACES            Available places to combine (default: value of -Ddomains)
+  OMP_SCHEDULE          OpenMP loop schedule (default: static)
+  DEBUG                 If non-empty, print debug diagnostics and retain temp files
+
+All other arguments are forwarded directly to 'omb' (run '\$OMB_EXE --help' for details).
+EOF
+}
 
 # Define options here
 _args=()
@@ -108,6 +145,7 @@ while [ $# -gt 0 ]; do
       shift
       if [[ $# -lt 1 ]]; then
         echo >&2 "$_prefix missing argument to -Ddomains <>"
+        exit 1
       fi
       _domains="$1"
       ;;
@@ -126,14 +164,11 @@ while [ $# -gt 0 ]; do
       _without_place_info=1
       ;;
     -h|--help)
-
-      echo "$0 help information"
-
-      shift
+      print_help
       exit 0
       ;;
     *)
-      _args+=($1)
+      _args+=("$1")
       ;;
   esac
   shift
@@ -154,19 +189,31 @@ fi
 if [[ -n "$DEBUG" ]]; then
   echo >&2 "$_prefix_debug OMB_EXE=$OMB_EXE"
   echo >&2 "$_prefix_debug OMP_NUM_THREADS=$OMP_NUM_THREADS"
-  echo >&2 "$_prefix_debug OMP_PLACES=$OMB_PLACES"
+  echo >&2 "$_prefix_debug OMP_PLACES=$OMP_PLACES"
   echo >&2 "$_prefix_debug OMP_SCHEDULE=$OMP_SCHEDULE"
   echo >&2 "$_prefix_debug domains=$_domains"
   echo >&2 "$_prefix_debug single=$_single"
   echo >&2 "$_prefix_debug without-place-info=$_without_place_info"
-  echo >&2 "$_prefix_debug arguments passed to 'omb': $@"
+  echo >&2 "$_prefix_debug arguments passed to 'omb': ${_args[*]}"
 fi
+
+_keep_tmp=0
+function cleanup_tmp() {
+  if [[ $_keep_tmp -eq 0 && -n "$tmp_dir" && -d "$tmp_dir" ]]; then
+    rm -rf "$tmp_dir"
+  fi
+}
 
 function error_show_tmp() {
   # Simple function to show the temporary content, mainly for debugging
-  echo >&2 "$_prefix Temporary files with content of the $OMB_EXE -env"
-  echo >&2 "$_prefix    $tmpdomains contains export for OMP_PLACES=$_domains"
-  echo >&2 "$_prefix    $tmpplaces contains export for OMP_PLACES=$INPUT_OMP_PLACES"
+  if [[ -n "$DEBUG" ]]; then
+    _keep_tmp=1
+    echo >&2 "$_prefix Temporary files with content of the $OMB_EXE -env"
+    echo >&2 "$_prefix    $tmpdomains contains export for OMP_PLACES=$_domains"
+    echo >&2 "$_prefix    $tmpplaces contains export for OMP_PLACES=$INPUT_OMP_PLACES"
+  else
+    echo >&2 "$_prefix Re-run with DEBUG=1 to keep temporary $OMB_EXE -env files for inspection."
+  fi
 }
 
 function _debug_array {
@@ -208,7 +255,7 @@ function get_env {
     -num-threads)
       # Retrieve total number of threads that this test should encompass
 
-      var=$(grep "omp num_threads" $file)
+      var=$(grep "^omp num_threads[[:space:]]" "$file")
       var=${var##*:}
       var=${var// /}
       ;;
@@ -218,7 +265,7 @@ function get_env {
       # in the environment.
       # Note, that by default the domains are *cores* (see -Ddomains).
 
-      var=$(grep "omp num_places" $file)
+      var=$(grep "^omp num_places[[:space:]]" "$file")
       var=${var##*:}
       var=${var// /}
       ;;
@@ -229,12 +276,16 @@ function get_env {
       #   var[0]=0,1,2
       #   var[1]=3,4
 
-      while IFS= read -r omp_place_proc_ids
-      do
-        if [[ $omp_place_proc_ids =~ $PLACE_PROC_IDS_RE ]]; then
-          var[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
-        fi
-      done <<< $(grep -e "omp \[[ 0-9]*\] place_proc_ids" $file)
+      local _matched_lines
+      _matched_lines=$(grep -e "^omp \[[ 0-9]*\] place_proc_ids" "$file")
+      if [[ -n "$_matched_lines" ]]; then
+        while IFS= read -r omp_place_proc_ids
+        do
+          if [[ $omp_place_proc_ids =~ $PLACE_PROC_IDS_RE ]]; then
+            var[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+          fi
+        done <<< "$_matched_lines"
+      fi
       ;;
 
     -place-num-places)
@@ -272,25 +323,35 @@ function get_env {
 
 # Create a nested loop-construct based on the OMP_PLACES.
 # Currently, only the comma-separated one is acceptable.
-tmp_dir=$(mktemp --directory omb-driver.XXXXXX --tmpdir)
-trap "rm -rf '$tmp_dir' ; exit 1" SIGINT SIGKILL
-tmpdomains=$tmp_dir/domains
-tmpplaces=$tmp_dir/places
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/omb-driver.XXXXXX")
+trap 'cleanup_tmp' EXIT
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
+tmpdomains="$tmp_dir/domains"
+tmpplaces="$tmp_dir/places"
 
 # Ask OpenMP how the places are located.
 # Then, we will collect them through scripts.
 # We use this first invocation to figure out if the hardware has HW-threads
 # or not.
 # It will also be used to figure out if round-robin places are available.
-OMP_PLACES="$_domains" OMP_NUM_THREADS=1 $OMB_EXE -env 2>/dev/null > $tmpdomains
-OMP_PLACES="$INPUT_OMP_PLACES" $OMB_EXE -env 2>/dev/null > $tmpplaces
+if ! OMP_PLACES="$_domains" OMP_NUM_THREADS=1 "$OMB_EXE" -env > "$tmpdomains" 2>/dev/null; then
+  echo >&2 "$_prefix failed to query domains via: OMP_PLACES=$_domains OMP_NUM_THREADS=1 $OMB_EXE -env"
+  error_show_tmp
+  exit 1
+fi
+if ! OMP_PLACES="$INPUT_OMP_PLACES" "$OMB_EXE" -env > "$tmpplaces" 2>/dev/null; then
+  echo >&2 "$_prefix failed to query places via: OMP_PLACES=$INPUT_OMP_PLACES $OMB_EXE -env"
+  error_show_tmp
+  exit 1
+fi
 
 # Get all available places depending on the _domains variable.
 # If the hardware has HW-threads, and _domains=cores, then
 # we'll get a list of {0,1},{2,3},...,{NT-2,NT-1}
 # Afterwards we'll use this to determine whether a requested
 # place is overlapping several domains.
-get_env domains_place_proc_ids $tmpdomains -place-proc-ids
+get_env domains_place_proc_ids "$tmpdomains" -place-proc-ids
 
 _debug_array domains_place_proc_ids "Processor ID's per domain (irrespective of OMP_PLACES)"
 
@@ -302,10 +363,14 @@ _debug_array domains_place_proc_ids "Processor ID's per domain (irrespective of 
 # - 0 2 4 == the 2nd place consists of either of these core IDs
 # In this case the read proc id's and num-places are with respect
 # to the user defined OMP_PLACES
-get_env place_proc_ids $tmpplaces -place-proc-ids
-get_env num_threads $tmpplaces -num-threads
-num_threads_m1=$num_threads
-let num_threads_m1--
+get_env place_proc_ids "$tmpplaces" -place-proc-ids
+get_env num_threads "$tmpplaces" -num-threads
+if ! [[ "$num_threads" =~ ^[0-9]+$ ]] || [[ "$num_threads" -lt 1 ]]; then
+  echo >&2 "$_prefix failed to detect num_threads from $OMB_EXE -env (got: '$num_threads')"
+  error_show_tmp
+  exit 1
+fi
+num_threads_m1=$((num_threads - 1))
 
 _debug_array place_proc_ids "Processor ID's per place (user defined)"
 
@@ -367,21 +432,16 @@ _debug_array place_ndomains "Number of overlapping domains for each place."
 # That has to be the users responsibility for the time being.
 
 # Add all places which spans more than 1 domain.
-# This will put its domain in as many times as needed until the place
-for idomain in $(seq 2 $max_ndomains)
+# Capture original indices so appended copies are not re-duplicated exponentially.
+orig_place_indices=("${!place_proc_ids[@]}")
+for ((idomain = 2; idomain <= max_ndomains; idomain++))
 do
-  for idx in ${!place_proc_ids[@]}
+  for idx in "${orig_place_indices[@]}"
   do
-    newidx=${#place_proc_ids[@]}
-    #if [ $newidx -ge $num_threads ]; then
-      # Only add new places if the number of available
-      # places are below the number of threads
-    #  break
-    #fi
-
     # Check if this place has enough domains to add a new
     # place to the list.
-    if [ $idomain -le ${place_ndomains[$idx]} ]; then
+    if [ "$idomain" -le "${place_ndomains[$idx]}" ]; then
+      newidx=${#place_proc_ids[@]}
       place_proc_ids[$newidx]="${place_proc_ids[$idx]}"
       place_ndomains[$newidx]=${place_ndomains[$idx]}
     fi
@@ -393,7 +453,7 @@ _debug_array place_proc_ids "Processor ID's per place (after duplicating missing
 num_places=${#place_proc_ids[@]}
 num_places_m1=$((num_places - 1))
 
-if [ $num_places -lt $num_threads ]; then
+if [ "$num_places" -lt "$num_threads" ]; then
 
   echo >&2 "$_prefix got fewer places than threads"
   echo >&2 "$_prefix   omp_num_places  = $num_places"
@@ -410,7 +470,7 @@ fi
 # And then construct the actual format specifier that is used to
 # create a consistent table of output.
 max_len=0
-for i in $(seq 0 $num_places_m1)
+for ((i = 0; i <= num_places_m1; i++))
 do
   len=${#place_proc_ids[$i]}
   [[ $len -gt $max_len ]] && max_len=$len
@@ -426,7 +486,11 @@ fmt="%${max_len}s"
 #   OMP_NUM_THREADS X-nested loop construct.
 
 # Define the array.
-declare -a bench_places=($(seq 0 $num_threads_m1 ))
+declare -a bench_places=()
+for ((i = 0; i <= num_threads_m1; i++))
+do
+  bench_places+=("$i")
+done
 
 # Create a nested loop construct.
 function loop_bench_places {
@@ -469,13 +533,25 @@ function loop_bench_places {
   fi
 }
 
+declare -A _seen_combos=()
+
 function run_bench_places {
   local id
+  local combo_key
+
+  # When places were duplicated across multiple domains, skip duplicate combinations
+  if [[ "$max_ndomains" -gt 1 ]]; then
+    combo_key=$(for id in "${bench_places[@]}"; do printf '%s\n' "${place_proc_ids[$id]}"; done | sort | paste -sd ';' -)
+    if [[ -n "${_seen_combos[$combo_key]}" ]]; then
+      return 0
+    fi
+    _seen_combos[$combo_key]=1
+  fi
 
   # Incrementally add to OMP_PLACES until all places has been
   # specified.
   OMP_PLACES=""
-  for id in ${bench_places[@]}
+  for id in "${bench_places[@]}"
   do
     # Print out the fields
     if [[ $_without_place_info -eq 0 ]]; then
@@ -492,7 +568,7 @@ function run_bench_places {
   fi
 
   # Write out so it can be tabularized
-  OMP_PLACES="${OMP_PLACES}" $OMB_EXE ${_args[@]}
+  OMP_PLACES="${OMP_PLACES}" "$OMB_EXE" "${_args[@]}"
   return $?
 }
 
@@ -503,7 +579,7 @@ do
   run_bench_places
   retval=$?
   if [[ $retval -ne 0 ]]; then
-    echo >&2 "$_prefix failed to run place = ${bench_places[@]}"
+    echo >&2 "$_prefix failed to run place = ${bench_places[*]}"
 
     error_show_tmp
 
@@ -516,5 +592,4 @@ do
   [ $? -ne 0 ] && break
 done
 
-rm -rf "$tmp_dir"
 exit 0

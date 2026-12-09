@@ -5,12 +5,20 @@ set(triad_kernels
   do
   do_simd
   workshare
-  taskloop
-  taskloop_simd
   loop
-  teams_distribute
-  teams_parallel
 )
+if( f_omp_taskloop )
+  list(APPEND triad_kernels taskloop)
+endif()
+if( f_omp_taskloop_simd )
+  list(APPEND triad_kernels taskloop_simd)
+endif()
+if( f_omp_cpu_teams_distribute )
+  list(APPEND triad_kernels teams_distribute)
+endif()
+if( f_omp_cpu_teams_parallel )
+  list(APPEND triad_kernels teams_parallel)
+endif()
 foreach(kernel IN LISTS triad_kernels)
   # Do the preprocessing
   omb_fyppify(

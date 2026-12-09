@@ -23,8 +23,8 @@ check_fortran_source_compiles("${source}" f_iso_fortran_env_int SRC_EXT f90)
 CHECK_PASS_FAIL( f_iso_fortran_env_int REQUIRED )
 
 
-CHECK_START("* has iso_fortran_env: real${prec}")
 macro(CHECK_REAL prec)
+CHECK_START("* has iso_fortran_env: real${prec}")
 set(source "
 use, intrinsic :: iso_fortran_env, only : real${prec}
 real(real${prec}) :: r
@@ -32,7 +32,7 @@ r = 1.
 print *, sin(r)
 end")
 check_fortran_source_compiles("${source}" f_iso_fortran_env_${prec} SRC_EXT f90)
-CHECK_PASS_FAIL( f_iso_fortran_env_${prec} QUIET ${ARGN} )
+CHECK_PASS_FAIL( f_iso_fortran_env_${prec} ${ARGN} )
 endmacro()
 
 # Check all the real* variants from iso_fortran_env
@@ -46,7 +46,6 @@ endif()
 if( f_iso_fortran_env_128 )
   list(APPEND OMB_FYPP_FLAGS "-DOMB_REAL128")
 endif()
-list(POP_BACK CMAKE_MESSAGE_INDENT)
 
 
 CHECK_START("* has CONTIGUOUS")

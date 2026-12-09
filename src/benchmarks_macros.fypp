@@ -22,10 +22,12 @@
    #:if in_teams == 0
 !$omp barrier
 !$omp ${OMB_OMP_MASKED}$
-   #:endif
-   call timing%stop(${var}$, options%it_per_timing)
-   #:if in_teams == 0
+      call timing%stop(${var}$, options%it_per_timing)
 !$omp end ${OMB_OMP_MASKED}$
+   #:else
+      if (team == 0) then
+         call timing%stop(${var}$, options%it_per_timing)
+      end if
    #:endif
 #:enddef
 

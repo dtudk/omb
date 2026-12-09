@@ -25,6 +25,9 @@ program main
    ! Generally, the OpenMP implementation is a bit
    ! behind for fortran compilers.
    use timing_m, only: timing_initialize
+   #:if defined("OMB_TIMING_SYSTEM_CLOCK")
+      use timing_m, only: timing_get_sys_tick
+   #:endif
    use options_m
    use results_m, only: results_t
    use info_omp_m, only: info_env_t
@@ -86,6 +89,7 @@ program main
    logical :: option_set_it = .false.
    logical :: option_set_it_per_timing = .false.
    logical :: option_set_warmup = .false.
+   logical :: show_help = .false.
 
    integer :: rank_mpi = 0
    #:if defined('OMB_MPI')
@@ -120,11 +124,11 @@ program main
 
    block
       integer :: nargs
-      integer :: iarg
+      integer :: iarg, ios
       character(len=256) :: arg
       integer :: idx, istr_size
-      character(len=2), parameter :: STR_SIZES(8) = ["kb", "k ", "mb", "m ", "gb", "g ", "tb", "t "]
-      integer, parameter :: POWER_SIZES(8) = [1, 1, 2, 2, 3, 3, 4, 4]
+      character(len=2), parameter :: STR_SIZES(9) = ["kb", "k ", "mb", "m ", "gb", "g ", "tb", "t ", "b "]
+      integer, parameter :: POWER_SIZES(9) = [1, 1, 2, 2, 3, 3, 4, 4, 0]
 
       nargs = command_argument_count()
       iarg = 1
@@ -160,8 +164,8 @@ program main
             iarg = iarg + 1
             call read_and_check_next_arg(iarg, arg)
 
-            read (arg, *) options%num_threads
-            if (options%num_threads < 1) then
+            read (arg, *, iostat=ios) options%num_threads
+            if (ios /= 0 .or. options%num_threads < 1) then
                write (ERROR_UNIT, *) "The number of threads *must* be 1 or more."
                stop 4
             end if
@@ -177,11 +181,16 @@ program main
             iarg = iarg + 1
             call read_and_check_next_arg(iarg, arg)
 
+            num_tasks = 0
             block
                character(len=len(arg)) :: left, right
                call split_comma(arg, left, right)
                if (len_trim(right) > 0) then
-                  read (right, *) num_tasks
+                  read (right, *, iostat=ios) num_tasks
+                  if (ios /= 0 .or. num_tasks < 1) then
+                     write (ERROR_UNIT, *) "Invalid num_tasks argument to -kernel: ", trim(right)
+                     stop 4
+                  end if
                end if
                ! Always remove everything right of comma :)
                arg = left
@@ -367,8 +376,8 @@ program main
             iarg = iarg + 1
             call read_and_check_next_arg(iarg, arg)
 
-            read (arg, *) options%warmup_it
-            if (options%warmup_it < 1) then
+            read (arg, *, iostat=ios) options%warmup_it
+            if (ios /= 0 .or. options%warmup_it < 1) then
                write (ERROR_UNIT, *) "The number of warmup iterations *must* be 1 or more."
                stop 4
             end if
@@ -387,7 +396,11 @@ program main
 
             ! For a negative number, this means that we'll request
             ! a specific number of timings
-            read (arg, *) options%it
+            read (arg, *, iostat=ios) options%it
+            if (ios /= 0 .or. options%it == 0) then
+               write (ERROR_UNIT, *) "Invalid --it argument: ", trim(arg)
+               stop 4
+            end if
 
          case ("-it-per-timing")
 
@@ -401,8 +414,8 @@ program main
             iarg = iarg + 1
             call read_and_check_next_arg(iarg, arg)
 
-            read (arg, *) options%it_per_timing
-            if (options%it_per_timing < 1) then
+            read (arg, *, iostat=ios) options%it_per_timing
+            if (ios /= 0 .or. options%it_per_timing < 1) then
                write (ERROR_UNIT, *) "The number of iterations must be larger than 0!"
                stop 4
             end if
@@ -418,16 +431,16 @@ program main
             iarg = iarg + 1
             call read_and_check_next_arg(iarg, arg)
 
-            read (arg, *) options%simd_len
-            if (options%simd_len < 1) then
+            read (arg, *, iostat=ios) options%simd_len
+            if (ios /= 0 .or. options%simd_len < 1) then
                write (ERROR_UNIT, *) "The number of simd instructions must be larger than 0!"
                stop 4
             end if
 
-         case ("-n", "-s")
+         case ("-n", "-s", "-size")
 
             if (iarg >= nargs) then
-               write (ERROR_UNIT, *) "Too few arguments, -n/-s has no argument"
+               write (ERROR_UNIT, *) "Too few arguments, -n/-s/--size has no argument"
                stop 3
             end if
 
@@ -440,29 +453,33 @@ program main
 
             block
                logical :: found
+               integer :: unit_len, arg_len
 
                found = .false.
-               ! We need to check if kb/kB/k, mb/MB/m, gb/GB/g is in the arg
+               arg_len = len_trim(arg)
+               ! We need to check if kb/kB/k, mb/MB/m, gb/GB/g, tb/TB/t, b/B is at the end of arg
                do istr_size = 1, size(STR_SIZES)
-                  idx = index(trim(arg), trim(STR_SIZES(istr_size)))
-                  if (idx > 0) then
+                  unit_len = len_trim(STR_SIZES(istr_size))
+                  idx = index(arg(1:arg_len), STR_SIZES(istr_size) (1:unit_len))
+                  if (idx > 1 .and. idx + unit_len - 1 == arg_len) then
                      if (options%debug) then
                         write (OUTPUT_UNIT, *) "Converting", trim(arg)
                         write (OUTPUT_UNIT, *) "To unit = ", trim(STR_SIZES(istr_size))
                      end if
 
-                     arg(idx:idx + 1) = " "
-                     read (arg, *) bytes
-                     ! this converts 10MB to
-                     ! 10 * 1024**2
-                     bytes = bytes*1024_int64**POWER_SIZES(istr_size)
-                     found = .true.
+                     read (arg(1:idx - 1), *, iostat=ios) bytes
+                     if (ios == 0 .and. bytes > 0._real64) then
+                        ! this converts 10MB to
+                        ! 10 * 1024**2
+                        bytes = bytes*1024_int64**POWER_SIZES(istr_size)
+                        found = .true.
+                     end if
                      exit
                   end if
                end do
 
                if (.not. found) then
-                  write (ERROR_UNIT, *) "Could not interpret your -n argument: ", trim(arg)
+                  write (ERROR_UNIT, *) "Could not interpret your -n/-s/--size argument: ", trim(arg)
                   stop 4
                end if
 
@@ -480,8 +497,8 @@ program main
             iarg = iarg + 1
             call read_and_check_next_arg(iarg, arg)
 
-            read (arg, *) options%offset
-            if (options%offset < 0) then
+            read (arg, *, iostat=ios) options%offset
+            if (ios /= 0 .or. options%offset < 0) then
                write (ERROR_UNIT, *) "The offset between arrays *must* be a positive number"
                stop 4
             end if
@@ -492,10 +509,8 @@ program main
 
          case ("help", "-help", "-h")
 
-            call print_help()
-
-            ! No need to stop (return will stop as well)
-            return
+            show_help = .true.
+            exit
 
          case default
 
@@ -511,333 +526,363 @@ program main
 
    end block
 
-   block
+   if (show_help) then
+      if (rank_mpi == 0) call print_help()
+   else
 
-      ! Correct OpenMP defaults
-      character(len=256) :: arg
-      integer :: i
+      block
 
-      call get_environment_variable("OMP_SCHEDULE", arg, i)
-      if (i <= 0) then
-         ! schedule not set, do not rely on the implementation specific
-         ! set it to static
-         call omp_set_schedule(OMP_SCHED_STATIC, 0)
+         ! Correct OpenMP defaults
+         character(len=256) :: arg
+         integer :: i
+
+         call get_environment_variable("OMP_SCHEDULE", arg, i)
+         if (i <= 0) then
+            ! schedule not set, do not rely on the implementation specific
+            ! set it to static
+            call omp_set_schedule(OMP_SCHED_STATIC, 0)
+         end if
+
+      end block
+
+      ! Specify number of threads used
+      call omp_set_num_threads(options%num_threads)
+
+      if (.not. associated(options%kernel)) then
+         ! default to the DO kernel
+         allocate (kernel_do_t::options%kernel)
       end if
 
-   end block
-
-   ! Specify number of threads used
-   call omp_set_num_threads(options%num_threads)
-
-   if (.not. associated(options%kernel)) then
-      ! default to the DO kernel
-      allocate (kernel_do_t::options%kernel)
-   end if
-
-   #:if defined('OMB_MPI')
-      if (rank_mpi > 0) then
-         options%debug = .false.
-      end if
-   #:endif
-
-   ! Generally, we will only use a single 2nd dimension.
-   ! Only for false-sharing do we need a 2nd dimension.
-   ! This will be set later
-   results%info%N(2) = 1
-
-   ! At this point, `bytes` is some size in bytes
-   ! Lets convert this to the number of elements for the given dtype
-   select case (dtype)
-      #:if "real16" in REALS
-         case (DTYPE_REAL16)
-         results%info%bits = storage_size(1._real16)
-      #:endif
-   case (DTYPE_REAL32)
-      results%info%bits = storage_size(1._real32)
-   case (DTYPE_REAL64)
-      results%info%bits = storage_size(1._real64)
-      #:if "real128" in REALS
-         case (DTYPE_REAL128)
-         results%info%bits = storage_size(1._real128)
-      #:endif
-   case default
-      write (ERROR_UNIT, *) "Unknown data-type!"
-      stop 21
-   end select
-
-   ! Convert bits -> bytes
-   if (mod(results%info%bits, 8) /= 0) then
-      write (ERROR_UNIT, *) "The data-type bit size is not divisible by 8."
-      write (ERROR_UNIT, *) "Currently not implemented!"
-      stop 30
-   end if
-
-   if (options%debug) then
-      write (OUTPUT_UNIT, debug_fmt_i) "target_bytes [B]", nint(bytes, int64)
-   end if
-
-   #:def CASE_DTYPE_BENCHMARK(name)
-      select case (dtype)
-         #:for real in REALS
-            case (DTYPE_${real.upper()}$)
-            benchmark => ${name}$_${real}$
-         #:endfor
-      end select
-   #:enddef CASE_DTYPE_BENCHMARK
-
-   select case (method)
-   case (METHOD_ADD)
-      method_str = "add"
-
-      @:CASE_DTYPE_BENCHMARK(bench_add)
-
-   case (METHOD_SCALE)
-      method_str = "scale"
-
-      @:CASE_DTYPE_BENCHMARK(bench_scale)
-
-   case (METHOD_COPY)
-      method_str = "copy"
-
-      @:CASE_DTYPE_BENCHMARK(bench_copy)
-
-   case (METHOD_TRIADD)
-      method_str = "triad"
-
-      @:CASE_DTYPE_BENCHMARK(bench_triadd)
-
-   case (METHOD_TETRADD)
-      method_str = "tetrad"
-
-      @:CASE_DTYPE_BENCHMARK(bench_tetradd)
-
-   case (METHOD_PENTADD)
-      method_str = "pentad"
-
-      @:CASE_DTYPE_BENCHMARK(bench_pentadd)
-
-   case (METHOD_READ)
-      method_str = "read"
-
-      @:CASE_DTYPE_BENCHMARK(bench_read)
-
-   case (METHOD_SUM)
-      method_str = "sum"
-
-      @:CASE_DTYPE_BENCHMARK(bench_sum)
-
-   case (METHOD_AXPY)
-      method_str = "axpy"
-
-      @:CASE_DTYPE_BENCHMARK(bench_axpy)
-
-   case (METHOD_FILL)
-      method_str = "fill"
-
-      @:CASE_DTYPE_BENCHMARK(bench_fill)
-
-   case (METHOD_FALSE_SHARING_TRIADD)
-      method_str = "fs:triad"
-
-      results%info%N(2) = options%num_threads
-
-      @:CASE_DTYPE_BENCHMARK(bench_false_sharing_triadd)
-
-   case (METHOD_FALSE_SHARING_TETRADD)
-      method_str = "fs:tetrad"
-
-      results%info%N(2) = options%num_threads
-
-      @:CASE_DTYPE_BENCHMARK(bench_false_sharing_tetradd)
-
-   case (METHOD_FALSE_SHARING_PENTADD)
-      method_str = "fs:pentad"
-
-      results%info%N(2) = options%num_threads
-
-      @:CASE_DTYPE_BENCHMARK(bench_false_sharing_pentadd)
-
-   case default
-
-      write (ERROR_UNIT, *) "No method defined, cannot run benchmark!"
-      stop 10
-
-   end select
-
-   ! Adjust number of iterations based on the byte size.
-   call results%info%correct_values(bytes)
-   bytes = results%info%elements()*results%info%element_bytes()
-
-   ! Determine if the counters are too small
-   block
-      integer(${OMB_INT_KIND}$) :: huge_N
-      huge_N = huge(results%info%N(1))
-      if (int(results%info%N(1), int64) + options%offset > huge_N .or. &
-          product(int(results%info%N, int64)) > huge_N) then
-         write (ERROR_UNIT, *) "Cannot store the array size in the variable, must use int64."
-         write (ERROR_UNIT, *) "Please recompile the program with -DOMB_INT_KIND=int64 (the default)."
-         stop 20
-      end if
-   end block
-
-   ! In case the kernel is the taskloop, and the num_tasks is < 1, then
-   ! we must specify the correct number of tasks so there is a limited
-   ! overhead of the task scheduling.
-   select type (kernel => options%kernel)
-   class is (kernel_taskloop_t)
-      call kernel%init(results%info%N(1), options%num_threads)
-   end select
-
-   ! At this point we should have:
-   ! n == elements along the distributed array dimension (<= big_n)
-   ! OpenMP information
-   if (info_env%show) then
-
-      call print_debug()
       #:if defined('OMB_MPI')
-         call show_info_mpi()
-      #:else
-         call show_info_omp()
+         if (rank_mpi > 0) then
+            options%debug = .false.
+         end if
       #:endif
 
-   else if (.not. options%dryrun) then ! only run in this case
+      ! Generally, we will only use a single 2nd dimension.
+      ! Only for false-sharing do we need a 2nd dimension.
+      ! This will be set later
+      results%info%N(2) = 1
 
-      if (.not. options%test) then
-         ! For very small arrays, we should do more iterations to correctly
-         ! capture minute timings.
-         ! In the following we'll try
-         ! So depends on whether the option has been set
-         block
-            integer :: ib, nb, n_halved
-            type(results_t) :: small
-            integer :: old_it, old_warmup_it
+      ! At this point, `bytes` is some size in bytes
+      ! Lets convert this to the number of elements for the given dtype
+      select case (dtype)
+         #:if "real16" in REALS
+            case (DTYPE_REAL16)
+            results%info%bits = storage_size(1._real16)
+         #:endif
+      case (DTYPE_REAL32)
+         results%info%bits = storage_size(1._real32)
+      case (DTYPE_REAL64)
+         results%info%bits = storage_size(1._real64)
+         #:if "real128" in REALS
+            case (DTYPE_REAL128)
+            results%info%bits = storage_size(1._real128)
+         #:endif
+      case default
+         write (ERROR_UNIT, *) "Unknown data-type!"
+         stop 21
+      end select
 
-            if (.not. option_set_it_per_timing) then
-               option_set_it_per_timing = .true.
+      ! Convert bits -> bytes
+      if (mod(results%info%bits, 8) /= 0) then
+         write (ERROR_UNIT, *) "The data-type bit size is not divisible by 8."
+         write (ERROR_UNIT, *) "Currently not implemented!"
+         stop 30
+      end if
 
-               ! Create a smaller one
-               small%info = results%info
-               ! We do not want to create timings for GB's of arrays
-               ! Instead, we reduce the arrays to <10MB, and then estimate
-               ! that the timings scales linearly... I know, bad, but
-               ! easier than trying to find defaults that scales to all
-               ! different archs.
-               n_halved = 0
-               do while (small%info%MB() > 10._real64)
-                  small%info%N(1) = small%info%N(1)/2
-                  n_halved = n_halved + 1
+      if (options%debug) then
+         write (OUTPUT_UNIT, debug_fmt_i) "target_bytes [B]", nint(bytes, int64)
+      end if
+
+      #:def CASE_DTYPE_BENCHMARK(name)
+         select case (dtype)
+            #:for real in REALS
+               case (DTYPE_${real.upper()}$)
+               benchmark => ${name}$_${real}$
+            #:endfor
+         end select
+      #:enddef CASE_DTYPE_BENCHMARK
+
+      select case (method)
+      case (METHOD_ADD)
+         method_str = "add"
+
+         @:CASE_DTYPE_BENCHMARK(bench_add)
+
+      case (METHOD_SCALE)
+         method_str = "scale"
+
+         @:CASE_DTYPE_BENCHMARK(bench_scale)
+
+      case (METHOD_COPY)
+         method_str = "copy"
+
+         @:CASE_DTYPE_BENCHMARK(bench_copy)
+
+      case (METHOD_TRIADD)
+         method_str = "triad"
+
+         @:CASE_DTYPE_BENCHMARK(bench_triadd)
+
+      case (METHOD_TETRADD)
+         method_str = "tetrad"
+
+         @:CASE_DTYPE_BENCHMARK(bench_tetradd)
+
+      case (METHOD_PENTADD)
+         method_str = "pentad"
+
+         @:CASE_DTYPE_BENCHMARK(bench_pentadd)
+
+      case (METHOD_READ)
+         method_str = "read"
+
+         @:CASE_DTYPE_BENCHMARK(bench_read)
+
+      case (METHOD_SUM)
+         method_str = "sum"
+
+         @:CASE_DTYPE_BENCHMARK(bench_sum)
+
+      case (METHOD_AXPY)
+         method_str = "axpy"
+
+         @:CASE_DTYPE_BENCHMARK(bench_axpy)
+
+      case (METHOD_FILL)
+         method_str = "fill"
+
+         @:CASE_DTYPE_BENCHMARK(bench_fill)
+
+      case (METHOD_FALSE_SHARING_TRIADD)
+         method_str = "fs:triad"
+
+         results%info%N(2) = options%num_threads
+
+         @:CASE_DTYPE_BENCHMARK(bench_false_sharing_triadd)
+
+      case (METHOD_FALSE_SHARING_TETRADD)
+         method_str = "fs:tetrad"
+
+         results%info%N(2) = options%num_threads
+
+         @:CASE_DTYPE_BENCHMARK(bench_false_sharing_tetradd)
+
+      case (METHOD_FALSE_SHARING_PENTADD)
+         method_str = "fs:pentad"
+
+         results%info%N(2) = options%num_threads
+
+         @:CASE_DTYPE_BENCHMARK(bench_false_sharing_pentadd)
+
+      case default
+
+         write (ERROR_UNIT, *) "No method defined, cannot run benchmark!"
+         stop 10
+
+      end select
+
+      ! Adjust number of iterations based on the byte size.
+      call results%info%correct_values(bytes)
+      bytes = results%info%elements()*results%info%element_bytes()
+
+      ! Determine if the counters are too small
+      block
+         integer(${OMB_INT_KIND}$) :: huge_N
+         huge_N = huge(results%info%N(1))
+         if (int(results%info%N(1), int64) + options%offset > huge_N .or. &
+             product(int(results%info%N, int64)) > huge_N) then
+            write (ERROR_UNIT, *) "Cannot store the array size in the variable, must use int64."
+            write (ERROR_UNIT, *) "Please recompile the program with -DOMB_INT_KIND=int64 (the default)."
+            stop 20
+         end if
+      end block
+
+      ! In case the kernel is the taskloop, and the num_tasks is < 1, then
+      ! we must specify the correct number of tasks so there is a limited
+      ! overhead of the task scheduling.
+      select type (kernel => options%kernel)
+      class is (kernel_taskloop_t)
+         call kernel%init(results%info%N(1), options%num_threads)
+      end select
+
+      ! At this point we should have:
+      ! n == elements along the distributed array dimension (<= big_n)
+      ! OpenMP information
+      if (info_env%show) then
+
+         call print_debug()
+         #:if defined('OMB_MPI')
+            call show_info_mpi()
+         #:else
+            call show_info_omp()
+         #:endif
+
+      else if (.not. options%dryrun) then ! only run in this case
+
+         if (.not. options%test) then
+            ! For very small arrays, we should do more iterations to correctly
+            ! capture minute timings.
+            ! In the following we'll try
+            ! So depends on whether the option has been set
+            block
+               integer :: ib, nb, n_halved
+               type(results_t) :: small
+               integer :: old_it, old_warmup_it
+
+               if (.not. option_set_it_per_timing) then
+                  option_set_it_per_timing = .true.
+
+                  ! Create a smaller one
+                  small%info = results%info
+                  ! We do not want to create timings for GB's of arrays
+                  ! Instead, we reduce the arrays to <10MB, and then estimate
+                  ! that the timings scales linearly... I know, bad, but
+                  ! easier than trying to find defaults that scales to all
+                  ! different archs.
+                  n_halved = 0
+                  do while (small%info%MB() > 10._real64 .and. small%info%N(1) > 1)
+                     small%info%N(1) = max(1_${OMB_INT_KIND}$, small%info%N(1)/2)
+                     n_halved = n_halved + 1
+                  end do
+
+                  ! For arrays smaller than 20 MB, we do a single off timing
+                  ! time the small memories.
+                  ! bump it up to more iterations for small memory footprints
+                  old_it = options%it
+                  old_warmup_it = options%warmup_it
+                  options%it = 1
+                  options%warmup_it = 1
+                  options%it_per_timing = 1
+                  call small%allocate(1)
+                  call benchmark(small%info%N(1), options, small)
+
+                  ! Restore the old timings
+                  options%it = old_it
+                  options%warmup_it = old_warmup_it
+
+                  ! the aimed timing should be 100 ms per timing cycle
+                  block
+                     real(real64) :: tick, est_time, est_it
+                     #:if defined("OMB_TIMING_SYSTEM_CLOCK")
+                        tick = timing_get_sys_tick()
+                     #:else
+                        tick = omp_get_wtick()
+                     #:endif
+                     est_time = max(small%times(1), tick)*(2._real64**n_halved)
+                     if (est_time > 0._real64) then
+                        est_it = 100.e-3_real64/est_time
+                        if (est_it >= real(huge(old_it), real64)) then
+                           options%it_per_timing = huge(old_it)
+                        else
+                           options%it_per_timing = max(1, ceiling(est_it))
+                        end if
+                     else
+                        options%it_per_timing = 10000
+                     end if
+                  end block
+                  #:if defined('OMB_MPI')
+                     if (size_mpi > 1) then
+                        old_it = options%it_per_timing
+                        call MPI_Allreduce(old_it, options%it_per_timing, 1, &
+                                           MPI_Integer, MPI_MAX, MPI_COMM_WORLD, ierr_mpi)
+                     end if
+                  #:endif
+
+                  call small%deallocate()
+               end if
+
+               nb = size(options_mem_boundaires)
+               do ib = 1, nb
+                  if (results%info%MB() <= options_mem_boundaires(ib) .or. ib == nb) then
+                     if (.not. option_set_warmup) &
+                        options%warmup_it = options_warmup(ib)
+
+                     ! Exit so we don't check the later ones!
+                     exit
+                  end if
                end do
 
-               ! For arrays smaller than 20 MB, we do a single off timing
-               ! time the small memories.
-               ! bump it up to more iterations for small memory footprints
-               old_it = options%it
-               old_warmup_it = options%warmup_it
-               options%it = 1
-               options%warmup_it = 1
-               options%it_per_timing = 1
-               call small%allocate(1)
-               call benchmark(small%info%N(1), options, small)
+            end block
 
-               ! Restore the old timings
-               options%it = old_it
-               options%warmup_it = old_warmup_it
-
-               ! the aimed timing should be 100 ms per timing cycle
-               old_it = ceiling(100.e-3_real64/(small%times(1)*2**n_halved))
-               options%it_per_timing = max(1, old_it)
-
-               call small%deallocate()
+            ! Forcefully update so we always do at least 2 timing iterations
+            if (options%it < 0) then
+               options%it = -options%it
+            else if (int(options%it, int64) < int(options%it_per_timing, int64)*2_int64) then
+               options%it = 2
+            else
+               ! Correct the timings for timings
+               ! This will run ~ options%it in total, but average across it_per_timing
+               ! timings
+               if (mod(options%it, options%it_per_timing) > options%it_per_timing/2) then
+                  options%it = options%it/options%it_per_timing + 1
+               else
+                  options%it = options%it/options%it_per_timing
+               end if
             end if
 
-            nb = size(options_mem_boundaires)
-            do ib = 1, nb
-               if (results%info%MB() <= options_mem_boundaires(ib) .or. ib == nb) then
-                  if (.not. option_set_warmup) &
-                     options%warmup_it = options_warmup(ib)
+            if (options%it < 1) then
+               write (ERROR_UNIT, "(a,tr1,i0,tr1,a)") "Number of iterations will be <= 0, please increase --it"
+               stop 3
+            end if
 
-                  ! Exit so we don't check the later ones!
-                  exit
-               end if
-            end do
-
-         end block
-
-         ! Forcefully update so we always do at least 2 iterations
-         if (options%it < 0) then
-            options%it = options%it_per_timing*(-options%it)
-         else if (options%it < options%it_per_timing*2) then
-            options%it = options%it_per_timing*2
-         end if
-
-         ! Correct the timings for timings
-         ! This will run ~ options%it in total, but average across it_per_timing
-         ! timings
-         if (mod(options%it, options%it_per_timing) > options%it_per_timing/2) then
-            options%it = options%it/options%it_per_timing + 1
          else
-            options%it = options%it/options%it_per_timing
+            ! Ensure that the test output is consistent
+            ! i.e. only 1 run for all methods!
+            options%it = 1
+            options%it_per_timing = 1
          end if
 
-         if (options%it < 1) then
-            write (ERROR_UNIT, "(a,tr1,i0,tr1,a)") "Number of iterations will be <= 0, please increase --it"
-            stop 3
+         call print_debug()
+
+         ! Allocate the timings
+         call results%allocate(options%it)
+
+         call benchmark(results%info%N(1), options, results)
+
+         ! Reduce the results
+
+         #:if defined('OMB_MPI')
+
+            if (size_mpi > 1) then
+               ! Only reduce, if we have more than 1 processor
+               call results%reduce_mpi()
+            end if
+
+         #:endif
+
+         if (rank_mpi == 0 .and. .not. options%test) then
+
+            write (OUTPUT_UNIT, "(tr1,a,t12)", advance="no") trim(method_str)
+            block
+               character(len=64) :: name
+               call options%kernel%name(name)
+               write (OUTPUT_UNIT, "(tr1,a,t26)", advance="no") trim(name)
+            end block
+            if (options%first_touch) then
+               ! parallel
+               write (OUTPUT_UNIT, "(tr1,i1)", advance="no") 1
+            else
+               ! master
+               write (OUTPUT_UNIT, "(tr1,i1)", advance="no") 0
+            end if
+            write (OUTPUT_UNIT, "(tr1,i2)", advance="no") results%info%bits/8
+            write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%info%MB()
+            write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_min()
+            write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_avg()
+            write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_std()
+            write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_max()
+            write (OUTPUT_UNIT, "(tr1,en16.8)", advance="no") results%bandwidth_gbs()
+            write (OUTPUT_UNIT, "(tr1,en16.8)", advance="no") results%gflops()
+            write (OUTPUT_UNIT, "(a)") ! line-break
+
+            flush OUTPUT_UNIT
+
          end if
+      end if !dryrun
 
-      else
-         ! Ensure that the test output is consistent
-         ! i.e. only 1 run for all methods!
-         options%it = 1
-         options%it_per_timing = 1
-      end if
-
-      call print_debug()
-
-      ! Allocate the timings
-      call results%allocate(options%it)
-
-      call benchmark(results%info%N(1), options, results)
-
-      ! Reduce the results
-
-      #:if defined('OMB_MPI')
-
-         if (size_mpi > 1) then
-            ! Only reduce, if we have more than 1 processor
-            call results%reduce_mpi(results)
-         end if
-
-      #:endif
-
-      if (rank_mpi == 0 .and. .not. options%test) then
-
-         write (OUTPUT_UNIT, "(tr1,a,t12)", advance="no") trim(method_str)
-         block
-            character(len=64) :: name
-            call options%kernel%name(name)
-            write (OUTPUT_UNIT, "(tr1,a,t24)", advance="no") trim(name)
-         end block
-         if (options%first_touch) then
-            ! parallel
-            write (OUTPUT_UNIT, "(tr1,i1)", advance="no") 1
-         else
-            ! master
-            write (OUTPUT_UNIT, "(tr1,i1)", advance="no") 0
-         end if
-         write (OUTPUT_UNIT, "(tr1,i2)", advance="no") results%info%bits/8
-         write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%info%MB()
-         write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_min()
-         write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_avg()
-         write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_std()
-         write (OUTPUT_UNIT, "(tr1,es16.8)", advance="no") results%time_max()
-         write (OUTPUT_UNIT, "(tr1,en16.8)", advance="no") results%bandwidth_gbs()
-         write (OUTPUT_UNIT, "(tr1,en16.8)", advance="no") results%gflops()
-         write (OUTPUT_UNIT, "(a)") ! line-break
-
-         flush OUTPUT_UNIT
-
-      end if
-   end if !dryrun
+   end if !show_help
 
    #:if defined('OMB_MPI')
       call MPI_Finalize(ierr_mpi)

@@ -16,8 +16,6 @@ execute_process(
   ERROR_VARIABLE fypp_stdout
 )
 if( NOT ${fypp_ret} EQUAL 0 )
-  CHECK_START("Checking Python + fypp")
-
   message(CHECK_START "Searching for Python")
 
   # We likely need the Python executable in front...
@@ -44,7 +42,6 @@ CHECK_PASS_FAIL(fypp_ret EXIT_CODE REQUIRED
   PASS "works"
 )
 message(STATUS "fypp --version: ${fypp_stdout}")
-list(POP_BACK CMAKE_MESSAGE_INDENT)
 
 
 # Below we setup the functions required to create the fyppified sources

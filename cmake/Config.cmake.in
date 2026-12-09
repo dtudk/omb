@@ -5,21 +5,20 @@ include(CheckLanguage)
 # Check that the fortran language is enabled
 check_language(Fortran)
 if( NOT CMAKE_Fortran_COMPILER )
-  message(FATAL_ERROR "fdict package requires Fortran language support")
+  message(FATAL_ERROR "@PROJECT_NAME@ package requires Fortran language support")
 endif()
 # should we instead just enable it in the config file?
 
 set(PROJECT_NAME "@PROJECT_NAME@")
-string(TOUPPER PROJECT_NAME_UPPER "${PROJECT_NAME}")
+string(TOUPPER "${PROJECT_NAME}" PROJECT_NAME_UPPER)
 
 set(${PROJECT_NAME}_CMAKE_BUILD_TYPE "@CMAKE_BUILD_TYPE@")
-set(${PROJECT_NAME}_Fortran_COMPILER_FLAGS "@CMAKE_Fortran_COMPILER_FLAGS@")
+set(${PROJECT_NAME}_Fortran_COMPILER_FLAGS "@CMAKE_Fortran_FLAGS@")
 set(${PROJECT_NAME}_Fortran_COMPILER "@CMAKE_Fortran_COMPILER@")
 set(${PROJECT_NAME}_Fortran_COMPILER_ID "@CMAKE_Fortran_COMPILER_ID@")
 set(${PROJECT_NAME}_VERSION "@PROJECT_VERSION@")
 
-set_and_check(${PROJECT_NAME}_INCLUDE_DIRS "@CMAKE_INSTALL_PREFIX@/@CMAKE_INSTALL_INCLUDEDIR@")
-set_and_check(${PROJECT_NAME}_LIBDIR "@CMAKE_INSTALL_PREFIX@/@CMAKE_INSTALL_LIBDIR@")
+set_and_check(${PROJECT_NAME}_BINDIR "@PACKAGE_CMAKE_INSTALL_BINDIR@")
 
 set(${PROJECT_NAME}_FOUND TRUE)
 

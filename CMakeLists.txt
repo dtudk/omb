@@ -50,7 +50,6 @@ set(OMB_DESCRIPTION "OpenMP benchmarks written in Fortran")
 set(COMPATIBILITY SameMajorVersion)
 
 # Print-out information about the build-properties
-include(cmake/ombDefaultFlags.cmake)
 include(cmake/ombInfo.cmake)
 
 # Add project options
@@ -79,7 +78,8 @@ if( OMB_WITH_MPI )
   list(APPEND OMB_FYPP_FLAGS "-DOMB_MPI=1")
 endif()
 
-option(OMB_INSTALL  "Install omb (or use as sub-project)" ${PROJECT_IS_TOP_LEVEL})
+string(COMPARE EQUAL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" OMB_IS_TOP_LEVEL)
+option(OMB_INSTALL "Install omb (or use as sub-project)" ${OMB_IS_TOP_LEVEL})
 
 # Now figure out how the tools should be used.
 set(OMB_INT_KIND "int64" CACHE STRING
@@ -120,20 +120,10 @@ else()
 endif()
 
 
-# Generally we do not need the rt library.
-# However, it should provide extended runtime precision for timers.
-# For GCC this is implicitly linked when using OpenMP.
-# So currently not really used...
-find_library(SysLib_rt
-  rt
-  DOC "The runtime library for extended timing precision."
-)
-
-
 message(STATUS "${PROJECT_NAME} options:")
 list(APPEND CMAKE_MESSAGE_INDENT "  ")
 
-#message(STATUS "Install: ${OMB_INSTALL}")
+message(STATUS "Install: ${OMB_INSTALL}")
 message(STATUS "Loop integers will be declared using: ${OMB_INT_KIND}")
 message(STATUS "Arrays will be declared using: ${OMB_ALLOC_TYPE}")
 message(STATUS "Timing benchmarks will use: ${OMB_TIMING}")
@@ -177,6 +167,7 @@ configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Config.cmake.in"
   "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
   INSTALL_DESTINATION "${OMB_INSTALL_CMAKECONFIG_DIR}"
+  PATH_VARS CMAKE_INSTALL_BINDIR
 )
 
 # Export a package version file
@@ -186,34 +177,35 @@ write_basic_package_version_file(
   COMPATIBILITY ${COMPATIBILITY}
 )
 
-# Install cmake configuration files
-install(
-  FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}ConfigVersion.cmake"
-  DESTINATION "${OMB_INSTALL_CMAKECONFIG_DIR}"
-)
+if( OMB_INSTALL )
+  # Install cmake configuration files
+  install(
+    FILES
+      "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
+      "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}ConfigVersion.cmake"
+    DESTINATION "${OMB_INSTALL_CMAKECONFIG_DIR}"
+  )
 
-install(
-  FILES "LICENSE"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/licences/${PROJECT_NAME}"
-)
+  install(
+    FILES "LICENSE"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/${PROJECT_NAME}"
+  )
 
+  # Install project
+  install(
+    EXPORT ${PROJECT_NAME}-targets
+    FILE ${PROJECT_NAME}Targets.cmake
+    NAMESPACE ${PROJECT_NAME}::
+    DESTINATION "${OMB_INSTALL_CMAKECONFIG_DIR}"
+  )
 
-# Install project
-install(
-  EXPORT ${PROJECT_NAME}-targets
-  FILE ${PROJECT_NAME}Targets.cmake
-  NAMESPACE ${PROJECT_NAME}::
-  DESTINATION "${OMB_INSTALL_CMAKECONFIG_DIR}"
-)
-
-# Export a cmake configuration for the targets if used as a sub-project
-export(
-  EXPORT ${PROJECT_NAME}-targets
-  NAMESPACE ${PROJECT_NAME}::
-  FILE "${PROJECT_NAME}Targets.cmake"
-)
+  # Export a cmake configuration for the targets if used as a sub-project
+  export(
+    EXPORT ${PROJECT_NAME}-targets
+    NAMESPACE ${PROJECT_NAME}::
+    FILE "${PROJECT_NAME}Targets.cmake"
+  )
+endif()
 
 list(POP_BACK CMAKE_MESSAGE_CONTEXT)
 

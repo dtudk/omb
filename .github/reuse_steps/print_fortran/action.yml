@@ -1,12 +1,9 @@
 name: fortran compiler info
-      echo "<<< START OF ENV >>>"
 
-on:
-  workflow_call:
-    inputs:
-      os:
-        required: true
-        type: string
+inputs:
+  os:
+    description: "Target operating system"
+    required: true
 
 outputs:
   fc:
@@ -16,7 +13,8 @@ outputs:
 runs:
   using: "composite"
   steps:
-  - shell: bash -el {0}
+  - id: detect
+    shell: bash -el {0}
     run: |
       set +e
       # Set to none, then we will create it...

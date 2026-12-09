@@ -187,8 +187,10 @@ contains
 
    subroutine kernel_taskloop_initialize(this, N, threads)
       class(kernel_taskloop_t), intent(inout) :: this
-      integer(int64), intent(in) :: N
+      integer(${OMB_INT_KIND}$), intent(in) :: N
       integer, intent(in) :: threads
+
+      integer(${OMB_INT_KIND}$) :: n_ten_threads
 
       if (this%num_tasks > 0) return
 
@@ -200,10 +202,11 @@ contains
       ! choice. So task size should be ~8 for optimal perf.
       ! Therefore we take the minimum:
       !    min(elements/8, 10 *num_threads)
-      if (N/8 < 10*threads) then
-         this%num_tasks = max(1, N/8)
+      n_ten_threads = int(10, ${OMB_INT_KIND}$)*int(threads, ${OMB_INT_KIND}$)
+      if (N/8 < n_ten_threads) then
+         this%num_tasks = max(1_${OMB_INT_KIND}$, N/8)
       else
-         this%num_tasks = 10*threads
+         this%num_tasks = n_ten_threads
       end if
 
    end subroutine
@@ -310,7 +313,8 @@ contains
             #:endif
          #:endif
       case default
-         stop 1
+         ! Leave `this` disassociated so the caller can report the error
+         nullify (this)
       end select
 
    end subroutine

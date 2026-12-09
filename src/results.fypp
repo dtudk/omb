@@ -2,7 +2,10 @@
 
 module results_m
 
-   use iso_fortran_env, only: real64, ${OMB_INT_KIND}$
+   use iso_fortran_env, only: real64, int64
+   #:if OMB_INT_KIND != "int64"
+      use iso_fortran_env, only: ${OMB_INT_KIND}$
+   #:endif
 
    implicit none
 
@@ -25,7 +28,9 @@ module results_m
 
       procedure, pass :: correct_values => info_correct_values
 
-      !< Total number of elements.
+      !< Number of elements per array.
+      procedure, pass :: array_elements => info_array_elements
+      !< Total number of elements across all arrays.
       procedure, pass :: elements => info_elements
       !< Get the full size in MB of the arrays
       procedure, pass :: MB => info_memory_mb
@@ -146,16 +151,15 @@ contains
       do i = 1, size(this%times, 1)
          std = std + (this%times(i) - avg)**2
       end do
-      std = std/(size(this%times, 1) - 1)
+      std = sqrt(std/(size(this%times, 1) - 1))
    end function
 
    #:if defined('OMB_MPI')
 
-      subroutine reduce_mpi(this, this_mpi)
+      subroutine reduce_mpi(this)
          use mpi_f08
 
-         class(results_t), intent(in) :: this
-         type(results_t), intent(inout) :: this_mpi
+         class(results_t), intent(inout) :: this
 
          integer :: ierr_mpi
          integer :: size_mpi
@@ -163,16 +167,16 @@ contains
          real(real64) :: time
 
          ! Get rank and size
-         call MPI_Comm_size(MPI_COMM_WORLD, size_mpi)
+         call MPI_Comm_size(MPI_COMM_WORLD, size_mpi, ierr_mpi)
 
          ! Reduce to the timings
          time = this%time_min()
 
          ! This will allow us to use the same object
-         call this_mpi%allocate(size_mpi)
+         call this%allocate(size_mpi)
 
          call MPI_Gather(time, 1, MPI_Double_Precision, &
-                         this_mpi%times, 1, MPI_Double_Precision, &
+                         this%times, 1, MPI_Double_Precision, &
                          0, MPI_COMM_WORLD, ierr_mpi)
 
       end subroutine
@@ -196,24 +200,26 @@ contains
       ! So we don't do it.
 
       ! From bits to bytes
-      big_N = nint(bytes*8/(this%bits*this%narrays), int64)
-      ! at this point, big_N is the total number of elements
+      big_N = max(1_int64, nint(bytes*8/(this%bits*this%narrays), int64))
+      ! at this point, big_N is the total number of elements per array
 
       ! Reduce n since the method multiplies by num_threads
       if (this%N(2) > 1) then
-         associate (N1 => this%N(1), N2 => this%N(2))
-            ! N1 contains the full number of elements
-            big_N = max(1, nint(real(N1, real64)/N2, int64))
-         end associate
+         big_N = max(1_int64, nint(real(big_N, real64)/this%N(2), int64))
       end if
       this%N(1) = big_N
 
    end subroutine
 
+   pure function info_array_elements(this) result(elements)
+      class(algorithm_info_t), intent(in) :: this
+      integer(int64) :: elements
+      elements = product(int(this%N, int64))
+   end function
    pure function info_elements(this) result(elements)
       class(algorithm_info_t), intent(in) :: this
       integer(int64) :: elements
-      elements = product(int(this%N, int64))*this%narrays
+      elements = this%array_elements()*this%narrays
    end function
    pure function info_memory_mb(this) result(MB)
       class(algorithm_info_t), intent(in) :: this
@@ -237,13 +243,13 @@ contains
    pure function info_gmop(this) result(GMOP)
       class(algorithm_info_t), intent(in) :: this
       real(real64) :: GMOP
-      GMOP = (this%stores + this%reads)*this%elements()/1000._real64**3
+      GMOP = (this%stores + this%reads)*real(this%array_elements(), real64)/1000._real64**3
    end function
 
    pure function info_gflop(this) result(GFLOP)
       class(algorithm_info_t), intent(in) :: this
       real(real64) :: GFLOP
-      GFLOP = this%flop*this%elements()/1000._real64**3
+      GFLOP = this%flop*real(this%array_elements(), real64)/1000._real64**3
    end function
 
 end module results_m

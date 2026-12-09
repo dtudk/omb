@@ -13,6 +13,7 @@ module benchmarks_helpers_m
 
    use omp_lib
 
+   use dummies_m, only: dummy
    use options_m
 
    implicit none
@@ -42,6 +43,7 @@ module benchmarks_helpers_m
    interface init_array
       #:for real in REALS
          module procedure :: init_array_${real}$
+         module procedure :: init_array_2d_${real}$
       #:endfor
    end interface
 
@@ -137,11 +139,58 @@ contains
             ! We can't do a reduction on the sum
             ! variable, since it is an orphaned
             ! method.
-!$omp do schedule(runtime) private(sum)
+!$omp do schedule(runtime)
             do i = 1, n
                sum = sum + a(i)
             end do
 !$omp end do
+            call dummy(sum)
+         end do
+
+      end subroutine
+
+      subroutine init_array_2d_${real}$ (n, a, v, options)
+         integer(${OMB_INT_KIND}$), intent(in) :: n
+         type(options_t), intent(in):: options
+         real(${real}$), intent(inout) :: a(:, :)
+         real(${real}$), intent(in) :: v
+
+         integer(${OMB_INT_KIND}$) :: i, j, n1, n2
+         real(${real}$) :: sum
+         integer :: it
+
+         n1 = size(a, 1, kind=${OMB_INT_KIND}$)
+         n2 = size(a, 2, kind=${OMB_INT_KIND}$)
+
+         if (options%first_touch) then
+!$omp do schedule(runtime) private(i)
+            do j = 1, n2
+               do i = 1, n1
+                  a(i, j) = v
+               end do
+            end do
+!$omp end do
+         else
+!$omp ${OMB_OMP_MASKED}$
+            do j = 1, n2
+               do i = 1, n1
+                  a(i, j) = v
+               end do
+            end do
+!$omp end ${OMB_OMP_MASKED}$
+!$omp barrier
+         end if
+
+         do it = 1, options%warmup_it
+            sum = 0._${real}$
+!$omp do schedule(runtime) private(i)
+            do j = 1, n
+               do i = 1, n1
+                  sum = sum + a(i, j)
+               end do
+            end do
+!$omp end do
+            call dummy(sum)
          end do
 
       end subroutine
@@ -176,7 +225,7 @@ contains
       if (nt == id + 1) then
          ! Ensure the last one gets the correct number of iterations
          ! In case it does not match number of threads
-         iend = iend + mod(n, nt)
+         iend = iend + mod(n, int(nt, ${OMB_INT_KIND}$))
       end if
 
    end subroutine

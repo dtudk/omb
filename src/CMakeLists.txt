@@ -41,10 +41,12 @@ target_link_libraries(
   $<$<BOOL:${OMB_WITH_MPI}>:MPI::MPI_Fortran>
   )
 
-# Install the library targets
-# It also exports to the name ${PROJECT_NAME}-targets
-# for subsequent usage in the installation of the library etc.
-install(
-  TARGETS omb
-  EXPORT ${PROJECT_NAME}-targets
-)
+if( OMB_INSTALL )
+  # Install the executable target
+  # It also exports to the name ${PROJECT_NAME}-targets
+  # for subsequent usage in the installation of the project etc.
+  install(
+    TARGETS omb
+    EXPORT ${PROJECT_NAME}-targets
+  )
+endif()

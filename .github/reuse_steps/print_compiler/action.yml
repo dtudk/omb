@@ -1,11 +1,9 @@
 name: Compiler info
 
-on:
-  workflow_call:
-    inputs:
-      os:
-        required: true
-        type: string
+inputs:
+  os:
+    description: "Target operating system"
+    required: true
 
 runs:
   using: "composite"

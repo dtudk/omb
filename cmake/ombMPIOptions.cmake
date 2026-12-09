@@ -7,7 +7,7 @@ list(APPEND CMAKE_REQUIRED_LIBRARIES MPI::MPI_Fortran)
 message(STATUS "Checking MPI mpi_f08 module")
 list(APPEND CMAKE_MESSAGE_INDENT "  ")
 
-CHECK_START("* has places information")
+CHECK_START("* has mpi_f08 module")
 set(source "
 use mpi_f08
 integer :: size, ierr

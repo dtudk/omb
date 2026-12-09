@@ -66,7 +66,7 @@ contains
                   a(i) = a(i) + scale*b(i)
                end do
                end do
-               call timing%stop(results%times(it))
+               call timing%stop(results%times(it), options%it_per_timing)
             end do
 
             #:if defined("OMB_OMP_TEAMS")
@@ -235,6 +235,7 @@ contains
                      do i = istart, iend
                         a(i) = a(i) + scale*b(i)
                      end do
+!$omp barrier
                   end do
 
                   @:TYPE_IS(kernel_manual_simd_t)

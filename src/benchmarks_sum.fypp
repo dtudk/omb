@@ -51,6 +51,8 @@ contains
             write (*, test_fmt, advance="no") sum(a(1:n)) - n*0.5_${real}$
          end if
 
+         sum_a = 0._${real}$
+
          select type (kernel => options%kernel)
 
          type is (kernel_serial_t)
@@ -122,7 +124,8 @@ contains
 
                   type is (kernel_teams_distribute_do_t)
 !$omp teams private(it,it_sub,i,team) &
-!$omp&  num_teams(options%num_threads) thread_limit(1)
+!$omp&  num_teams(options%num_threads) thread_limit(1) &
+!$omp&  reduction(+:sum_a)
 
                   team = omp_get_team_num()
 
@@ -131,6 +134,7 @@ contains
                      @:START_TIMING(in_teams=1)
                      do it_sub = 1, options%it_per_timing
 
+                        sum_a = 0._${real}$
 !$omp distribute parallel do dist_schedule(static) &
 !$omp&  reduction(+:sum_a)
                         do i = 1, n
@@ -185,6 +189,7 @@ contains
                      @:START_TIMING(in_teams=1)
                      do it_sub = 1, options%it_per_timing
 
+                        sum_a = 0._${real}$
 !$omp parallel do schedule(runtime) &
 !$omp&  reduction(+:sum_a)
                         do i = 1, n
@@ -210,6 +215,7 @@ contains
                      @:START_TIMING(in_teams=1)
                      do it_sub = 1, options%it_per_timing
 
+                        sum_a = 0._${real}$
 !$omp parallel
 !$omp loop reduction(+:sum_a)
                         do i = 1, n
@@ -289,6 +295,9 @@ contains
 
                   @:TYPE_IS(kernel_do_t)
                   do it_sub = 1, options%it_per_timing
+!$omp single
+                     sum_a = 0._${real}$
+!$omp end single
 !$omp do schedule(runtime) reduction(+:sum_a)
                      do i = 1, n
                         sum_a = sum_a + a(i)
@@ -298,6 +307,9 @@ contains
 
                   @:TYPE_IS(kernel_do_simd_t)
                   do it_sub = 1, options%it_per_timing
+!$omp single
+                     sum_a = 0._${real}$
+!$omp end single
 !$omp do simd schedule(${SIMD_SCHEDULE}$) reduction(+:sum_a) ${SIMDLEN}$
                      do i = 1, n
                         sum_a = sum_a + a(i)
@@ -308,6 +320,9 @@ contains
                   #:if defined("OMB_OMP_SIMD_NONTEMPORAL")
                      @:TYPE_IS(kernel_do_simd_nontemporal_t)
                      do it_sub = 1, options%it_per_timing
+!$omp single
+                        sum_a = 0._${real}$
+!$omp end single
 !$omp do simd schedule(${SIMD_SCHEDULE}$) reduction(+:sum_a) &
 !$omp&  nontemporal(a) ${SIMDLEN}$
                         do i = 1, n
@@ -328,32 +343,35 @@ contains
                      @:TYPE_IS(kernel_taskloop_t)
                      do it_sub = 1, options%it_per_timing
 !$omp single
+                        sum_a = 0._${real}$
 !$omp taskloop num_tasks(kernel%num_tasks) &
 !$omp&  reduction(+:sum_a)
                         do i = 1, n
                            sum_a = sum_a + a(i)
                         end do
 !$omp end taskloop
-!$omp end single nowait
-!$omp taskwait
+!$omp end single
                      end do
 
                      @:TYPE_IS(kernel_taskloop_simd_t)
                      do it_sub = 1, options%it_per_timing
 !$omp single
+                        sum_a = 0._${real}$
 !$omp taskloop simd num_tasks(kernel%num_tasks) &
 !$omp&  reduction(+:sum_a) ${SIMDLEN}$
                         do i = 1, n
                            sum_a = sum_a + a(i)
                         end do
 !$omp end taskloop simd
-!$omp end single nowait
-!$omp taskwait
+!$omp end single
                      end do
                   #:endif
 
                   @:TYPE_IS(kernel_loop_t)
                   do it_sub = 1, options%it_per_timing
+!$omp single
+                     sum_a = 0._${real}$
+!$omp end single
 !$omp loop reduction(+:sum_a)
                      do i = 1, n
                         sum_a = sum_a + a(i)

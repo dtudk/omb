@@ -69,7 +69,7 @@ contains
                   a(i) = b(i)*c(i) + d(i)*e(i)
                end do
                end do
-               call timing%stop(results%times(it))
+               call timing%stop(results%times(it), options%it_per_timing)
             end do
 
             #:if defined("OMB_OMP_TEAMS")

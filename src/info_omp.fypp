@@ -16,11 +16,6 @@ module info_omp_m
    public :: print_info_omp
    public :: info_env_t
 
-   ! This integer is used to size certain arrays used for internal data-output.
-   ! For very large CPU's (or GPU's) this might be too small, simply increase
-   ! it.
-   integer, parameter :: MAX_THREADS = 4096
-
    type info_env_t
 
       !< Whether or not to show things!
@@ -87,7 +82,7 @@ contains
 
       ! Generic system information
       write (OUTPUT_UNIT, FMT_SYS_I) "system_clock_rate", timing_get_sys_rate()
-      write (OUTPUT_UNIT, FMT_SYS_ES) "system_clock_rate [ns]", timing_get_sys_tick()*1e9
+      write (OUTPUT_UNIT, FMT_SYS_ES) "system_clock_tick [ns]", timing_get_sys_tick()*1e9
       write (OUTPUT_UNIT, FMT_SYS_I) "system_clock_max", timing_get_sys_max()
 
    end subroutine
@@ -185,7 +180,7 @@ contains
 
       n = omp_capture_affinity(string, "%P")
       if (n > len(string)) then
-         write (ERROR_UNIT, '(a,tr1,i0,tr1,a)') "Affinity format [%H] size is not big enough", n
+         write (ERROR_UNIT, '(a,tr1,i0,tr1,a)') "Affinity format [%P] size is not big enough", n
          stop 101
       end if
       write (OUTPUT_UNIT, FMT_a) "process_id", trim(adjustl(string))
@@ -275,7 +270,7 @@ contains
       thread = omp_get_thread_num()
 
       ! print out for each thread, in order!
-      do io_thread = 0, omp_get_max_threads() - 1
+      do io_thread = 0, omp_get_num_threads() - 1
          if (io_thread == thread) then
             n = omp_capture_affinity(string, "%i | %P")
             write (OUTPUT_UNIT, FMT_t_a) thread, "thread_id | process_id", trim(adjustl(string))
@@ -340,7 +335,7 @@ contains
       integer, intent(in), optional :: place_id, team
 
       integer :: n, thread, lplace_id
-      integer :: proc_ids(MAX_THREADS)
+      integer, allocatable :: proc_ids(:)
 
       if (present(place_id)) then
          lplace_id = place_id
@@ -349,7 +344,10 @@ contains
       end if
 
       n = omp_get_place_num_procs(lplace_id)
-      call omp_get_place_proc_ids(lplace_id, proc_ids)
+      allocate (proc_ids(max(0, n)))
+      if (n > 0) then
+         call omp_get_place_proc_ids(lplace_id, proc_ids)
+      end if
 
       if (present(team) .and. present(place_id)) then
          !write (OUTPUT_UNIT, FMT_teams_i_i) team, "place_num_procs", lplace_id, n
@@ -378,12 +376,15 @@ contains
       integer, intent(in), optional :: team
 
       integer :: n, thread
-      integer :: proc_ids(MAX_THREADS)
+      integer, allocatable :: proc_ids(:)
 
       #:if defined("OMB_OMP_PARTITION")
 
          n = omp_get_partition_num_places()
-         call omp_get_partition_place_nums(proc_ids)
+         allocate (proc_ids(max(0, n)))
+         if (n > 0) then
+            call omp_get_partition_place_nums(proc_ids)
+         end if
 
          if (present(team)) then
             write (OUTPUT_UNIT, FMT_teams_i) team, "partition_num_places", n
@@ -408,7 +409,7 @@ contains
    end subroutine
 
    subroutine info_print_omp_teams()
-      integer :: teams, team, io_team
+      integer :: teams, team
       integer :: threads, thread, io_thread
       integer :: place_id
 
@@ -420,50 +421,49 @@ contains
 
          team = omp_get_team_num()
          if (team == 0) then
-            ! AFAIK there is no synchronization in a teams construct
+            ! OpenMP does not support cross-team barriers inside a teams construct
             write (OUTPUT_UNIT, FMT_i) "num_teams", teams
             write (OUTPUT_UNIT, FMT_i) "max_teams", omp_get_max_teams()
             write (OUTPUT_UNIT, FMT_i) "teams_thread_limit", omp_get_teams_thread_limit()
          end if
 
          ! Use the parallel construct in the team construct
-         ! That is the only way we can create barriers etc.
+         ! to synchronize threads within each team.
+         ! Note: OpenMP does not provide synchronization across distinct teams,
+         ! so output from different teams may interleave.
 !$omp parallel default(private) shared(teams,team)
 
          ! See how many threads we have in this team...
          threads = omp_get_num_threads()
          thread = omp_get_thread_num()
 
-         do io_team = 0, teams - 1
-            if (team == io_team .and. thread == 0) then
-               write (OUTPUT_UNIT, FMT_teams_i) team, "num_threads", threads
+         if (thread == 0) then
+            write (OUTPUT_UNIT, FMT_teams_i) team, "num_threads", threads
 
-               ! write out allowed partitions for this enclosing team
-               call print_info_omp_partitions(team=team)
+            ! write out allowed partitions for this enclosing team
+            call print_info_omp_partitions(team=team)
 
-               do place_id = 0, omp_get_num_places() - 1
+            do place_id = 0, omp_get_num_places() - 1
 
-                  ! Since omp_place is not depending on the encapsulated environment
-                  ! it will always return the same thing.
-                  ! Except if runned on a different device.
-                  call print_info_omp_place(place_id, team=team)
+               ! Since omp_place is not depending on the encapsulated environment
+               ! it will always return the same thing.
+               ! Except if runned on a different device.
+               call print_info_omp_place(place_id, team=team)
 
-               end do
+            end do
+
+         end if
+!$omp barrier
+         flush OUTPUT_UNIT
+
+         do io_thread = 0, threads - 1
+            if (io_thread == thread) then
+
+               call print_info_omp_place(team=team)
 
             end if
 !$omp barrier
             flush OUTPUT_UNIT
-
-            do io_thread = 0, threads - 1
-               if (io_thread == thread) then
-
-                  call print_info_omp_place(team=team)
-
-               end if
-!$omp barrier
-               flush OUTPUT_UNIT
-            end do
-
          end do
 
 !$omp end parallel

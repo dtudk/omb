@@ -4,10 +4,34 @@
 ! attribute to ensure it gets copied into the function
 ! call.
 ! It will never be called in a branch-statement
-#:for real in REALS
-   subroutine dummy_${real}$ (v)
+module dummies_m
+
+   #:if "real16" in REALS
+      use iso_fortran_env, only: real16
+   #:endif
+   use iso_fortran_env, only: real32, real64
+   #:if "real128" in REALS
+      use iso_fortran_env, only: real128
+   #:endif
+
+   implicit none
+   private
+
+   interface dummy
+      #:for real in REALS
+         module procedure :: dummy_${real}$
+      #:endfor
+   end interface
+
+   public :: dummy
+
+contains
+
+   #:for real in REALS
+      subroutine dummy_${real}$ (v)
 !$omp declare simd notinbranch
-      use iso_fortran_env, only: ${real}$
-      real(${real}$), intent(in), value :: v
-   end subroutine
-#:endfor
+         real(${real}$), intent(in), value :: v
+      end subroutine
+   #:endfor
+
+end module dummies_m
