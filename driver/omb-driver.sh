@@ -11,6 +11,10 @@
 #
 #      Specifies the executable 'omb' from this project.
 #
+#    - OMB_MAX_THREADS
+#
+#      Specifies how many threads the -env target should extract information from.
+#
 #    - OMP_PLACES [=cores]
 #
 #      If not set, this will be defaulted to 'cores',
@@ -191,6 +195,7 @@ fi
 
 if [[ 0 -ne "0$DEBUG" ]]; then
   echo >&2 "$_prefix_debug OMB_EXE=$OMB_EXE"
+  echo >&2 "$_prefix_debug OMB_MAX_THREADS=$OMB_MAX_THREADS"
   echo >&2 "$_prefix_debug OMP_NUM_THREADS=$OMP_NUM_THREADS"
   echo >&2 "$_prefix_debug OMP_PLACES=$OMP_PLACES"
   echo >&2 "$_prefix_debug OMP_SCHEDULE=$OMP_SCHEDULE"
