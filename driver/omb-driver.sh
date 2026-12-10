@@ -107,6 +107,9 @@ if [ ! -x "$OMB_EXE" ]; then
   echo >&2 "$_prefix is not defined or not executable?"
   exit 1
 fi
+if [ -z "$OMB_MAX_THREADS" ]; then
+  OMB_MAX_THREADS="$OMP_NUM_THREADS"
+fi
 
 function print_help() {
   cat <<EOF
@@ -331,12 +334,12 @@ tmpplaces="$tmp_dir/places"
 # We use this first invocation to figure out if the hardware has HW-threads
 # or not.
 # It will also be used to figure out if round-robin places are available.
-if ! OMP_PLACES="$_domains" OMP_NUM_THREADS=1 "$OMB_EXE" -env > "$tmpdomains" 2>/dev/null; then
+if ! OMP_PLACES="$_domains" OMP_NUM_THREADS=$OMB_MAX_THREADS "$OMB_EXE" -env > "$tmpdomains" 2>/dev/null; then
   echo >&2 "$_prefix failed to query domains via: OMP_PLACES=$_domains OMP_NUM_THREADS=1 $OMB_EXE -env"
   error_show_tmp
   exit 1
 fi
-if ! OMP_PLACES="$INPUT_OMP_PLACES" "$OMB_EXE" -env > "$tmpplaces" 2>/dev/null; then
+if ! OMP_PLACES="$INPUT_OMP_PLACES" OMP_NUM_THREADS=$OMB_MAX_THREADS "$OMB_EXE" -env > "$tmpplaces" 2>/dev/null; then
   echo >&2 "$_prefix failed to query places via: OMP_PLACES=$INPUT_OMP_PLACES $OMB_EXE -env"
   error_show_tmp
   exit 1

@@ -171,6 +171,8 @@ contains
       call print_info_env("OMP_THREAD_LIMIT")
       call print_info_env("OMP_TOOL")
       call print_info_env("OMP_WAIT_POLICY")
+      call print_info_env("GOMP_CPU_AFFINITY")
+      call print_info_env("KMP_AFFINITY")
 
       ! Print basic affinity information
       affinity_fmt = " "
