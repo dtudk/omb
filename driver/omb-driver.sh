@@ -206,14 +206,10 @@ function cleanup_tmp() {
 
 function error_show_tmp() {
   # Simple function to show the temporary content, mainly for debugging
-  if [[ 0 -ne "0$DEBUG" ]]; then
-    _keep_tmp=1
-    echo >&2 "$_prefix Temporary files with content of the $OMB_EXE -env"
-    echo >&2 "$_prefix    $tmpdomains contains export for OMP_PLACES=$_domains"
-    echo >&2 "$_prefix    $tmpplaces contains export for OMP_PLACES=$INPUT_OMP_PLACES"
-  else
-    echo >&2 "$_prefix Re-run with DEBUG=1 to keep temporary $OMB_EXE -env files for inspection."
-  fi
+  _keep_tmp=1
+  echo >&2 "$_prefix Temporary files with content of the $OMB_EXE -env"
+  echo >&2 "$_prefix    $tmpdomains contains export for OMP_PLACES=$_domains"
+  echo >&2 "$_prefix    $tmpplaces contains export for OMP_PLACES=$INPUT_OMP_PLACES"
 }
 
 function _debug_array {
