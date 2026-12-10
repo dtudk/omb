@@ -101,10 +101,10 @@ list(APPEND OMB_FYPP_FLAGS -DOMB_ALLOC_TYPE="${OMB_ALLOC_TYPE}")
 
 
 # Now figure out how the tools should be used.
-set(OMB_TIMING "omp" CACHE STRING
+set(OMB_TIMING "systemclock" CACHE STRING
   "Which method to time the benchmarks with [omp,systemclock].")
 set_property(CACHE OMB_TIMING
-  PROPERTY STRINGS omp systemclock)
+  PROPERTY STRINGS systemclock omp)
 
 string(TOUPPER "${OMB_TIMING}" omb_timing_upper)
 # Remove underscore, allows system_clock

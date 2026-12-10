@@ -16,6 +16,8 @@ module timing_m
    public :: timing_get_sys_rate
    public :: timing_get_sys_max
    public :: timing_get_sys_tick
+   public :: timing_get_calc_tick_omp
+   public :: timing_get_calc_tick_sys
 
    type, public :: timing_t
 
@@ -96,5 +98,67 @@ contains
       end if
 
    end subroutine stop
+
+   function timing_get_calc_tick_omp() result(rate)
+      use omp_lib, only: omp_get_wtime
+
+      real(real64) :: rate
+
+      integer, parameter :: N_TIMINGS = 50
+      integer :: i
+      real(real64) :: times(N_TIMINGS)
+      real(real64) :: t0, t1
+      real(real64) :: tlim
+
+      ! We want to calculate the exact tick based on timings.
+      ! I.e. how precise is the tick really, unit is [s]
+      tlim = timing_get_sys_tick()/2
+
+      rate = huge(1._real64)
+      do i = 1, N_TIMINGS
+         t0 = omp_get_wtime()
+         do
+            t1 = omp_get_wtime()
+            if (t1 - t0 > tlim) exit
+         end do
+         times(i) = t1
+         if (i > 1) then
+            times(i - 1) = times(i) - times(i - 1)
+            rate = min(rate, times(i - 1))
+         end if
+      end do
+
+   end function
+
+   function timing_get_calc_tick_sys() result(rate)
+
+      real(real64) :: rate
+
+      integer, parameter :: N_TIMINGS = 50
+      integer :: i
+      integer(int64) :: times(N_TIMINGS)
+      integer(int64) :: t0, t1, dtmin
+
+      ! We want to calculate the exact tick based on timings.
+      ! I.e. how precise is the tick really, unit is [s]
+
+      dtmin = huge(1_int64)
+      do i = 1, N_TIMINGS
+         call system_clock(count=t0)
+         do
+            call system_clock(count=t1)
+            ! any clock means a timing
+            if (t1 - t0 > 0) exit
+         end do
+         times(i) = t1
+         if (i > 1) then
+            times(i - 1) = times(i) - times(i - 1)
+            dtmin = min(dtmin, times(i - 1))
+         end if
+      end do
+
+      rate = dtmin*timing_get_sys_tick()
+
+   end function
 
 end module timing_m

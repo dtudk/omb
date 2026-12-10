@@ -34,12 +34,14 @@ module info_omp_m
    character(len=*), parameter :: FMT_SYS_A = "('sys ',a,t40,':',tr1,a)"
    character(len=*), parameter :: FMT_SYS_E = "('sys ',a,t40,':',256(tr1,e0.10))"
    character(len=*), parameter :: FMT_SYS_ES = "('sys ',a,t40,':',256(tr1,es0.10))"
+   character(len=*), parameter :: FMT_SYS_EN = "('sys ',a,t40,':',256(tr1,en0.10))"
    character(len=*), parameter :: FMT_I = "('omp ',a,t40,':',256(tr1,i0))"
    character(len=*), parameter :: FMT_DA = "('omp ',a,t40,':',tr1,f0.10,tr1,a)"
    character(len=*), parameter :: FMT_T_DA = "('omp ',a,tr1,'[thread=',i0,',place=',i0,']',t40,':',tr1,f0.10,tr1,a)"
    character(len=*), parameter :: FMT_L = "('omp ',a,t40,':',256(tr1,l0))"
    character(len=*), parameter :: FMT_A = "('omp ',a,t40,':',256(tr1,a))"
    character(len=*), parameter :: FMT_ES = "('omp ',a,t40,':',256(tr1,es0.10))"
+   character(len=*), parameter :: FMT_EN = "('omp ',a,t40,':',256(tr1,en0.10))"
    character(len=*), parameter :: FMT_T_I = "('omp ','[',i0,']',tr1,a,t40,':',256(tr1,i0))"
    character(len=*), parameter :: FMT_T_IDS = "('omp ','[',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
    character(len=*), parameter :: FMT_T_A = "('omp ','[',i0,']',tr1,a,t40,':',256(tr1,a))"
@@ -60,6 +62,7 @@ contains
       use timing_m, only: timing_get_sys_rate
       use timing_m, only: timing_get_sys_tick
       use timing_m, only: timing_get_sys_max
+      use timing_m, only: timing_get_calc_tick_sys
 
       write (OUTPUT_UNIT, FMT_OMB_A) "alloc_type", "${OMB_ALLOC_TYPE}$"
       if (${OMB_INT_KIND}$ == int32) then
@@ -82,13 +85,17 @@ contains
 
       ! Generic system information
       write (OUTPUT_UNIT, FMT_SYS_I) "system_clock_rate", timing_get_sys_rate()
-      write (OUTPUT_UNIT, FMT_SYS_ES) "system_clock_tick [ns]", timing_get_sys_tick()*1e9
+      write (OUTPUT_UNIT, FMT_SYS_EN) "system_clock_tick [ns]", &
+         timing_get_sys_tick()*1e9
       write (OUTPUT_UNIT, FMT_SYS_I) "system_clock_max", timing_get_sys_max()
+      write (OUTPUT_UNIT, FMT_SYS_EN) "calc_sys_tick [ns]", &
+         timing_get_calc_tick_sys()*1e9
 
    end subroutine
 
    subroutine print_info_omp(info_env)
       use omp_lib, only: omp_get_wtick
+      use timing_m, only: timing_get_calc_tick_omp
 
       type(info_env_t), intent(in) :: info_env
 
@@ -101,7 +108,10 @@ contains
       real(real64) :: wtick
 
       ! Generic information on the OpenMP environment
-      write (OUTPUT_UNIT, FMT_ES) "get_wtick [ns]", omp_get_wtick()*1.e9
+      write (OUTPUT_UNIT, FMT_EN) "get_wtick [ns]", &
+         omp_get_wtick()*1e9
+      write (OUTPUT_UNIT, FMT_EN) "calc_omp_tick [ns]", &
+         timing_get_calc_tick_omp()*1e9
 
 !$omp parallel default(private)
 !$omp single

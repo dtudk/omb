@@ -186,7 +186,7 @@ if [ -z "$OMP_SCHEDULE" ]; then
   export OMP_SCHEDULE=static
 fi
 
-if [[ -n "$DEBUG" ]]; then
+if [[ 0 -ne "0$DEBUG" ]]; then
   echo >&2 "$_prefix_debug OMB_EXE=$OMB_EXE"
   echo >&2 "$_prefix_debug OMP_NUM_THREADS=$OMP_NUM_THREADS"
   echo >&2 "$_prefix_debug OMP_PLACES=$OMP_PLACES"
@@ -206,7 +206,7 @@ function cleanup_tmp() {
 
 function error_show_tmp() {
   # Simple function to show the temporary content, mainly for debugging
-  if [[ -n "$DEBUG" ]]; then
+  if [[ 0 -ne "0$DEBUG" ]]; then
     _keep_tmp=1
     echo >&2 "$_prefix Temporary files with content of the $OMB_EXE -env"
     echo >&2 "$_prefix    $tmpdomains contains export for OMP_PLACES=$_domains"
@@ -220,7 +220,7 @@ function _debug_array {
   local name="$1"
   local -n array="$1"
   shift
-  if [ -z "$DEBUG" ]; then
+  if [[ 0 -eq "0$DEBUG" ]]; then
     return
   fi
 
@@ -563,7 +563,7 @@ function run_bench_places {
   # Remove initial ','
   OMP_PLACES="${OMP_PLACES:1}"
 
-  if [[ -n "$DEBUG" ]]; then
+  if [[ 0 -ne "$DEBUG" ]]; then
     echo >&2 "$_prefix_debug benchmark: OMP_PLACES=${OMP_PLACES}"
   fi
 
@@ -579,7 +579,7 @@ do
   run_bench_places
   retval=$?
   if [[ $retval -ne 0 ]]; then
-    echo >&2 "$_prefix failed to run place = ${bench_places[*]}"
+    echo >&2 "$_prefix failed to run places = ${bench_places[*]}"
 
     error_show_tmp
 
