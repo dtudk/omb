@@ -94,6 +94,11 @@ formats (e.g. `cmake ... -DOMB_INT_KIND=...`).
 
     Use the fortran intrinsic `system_clock`.
 
+- `OMB_SIMDLEN`
+  Controls the compile-time OpenMP `simdlen(<N>)` clause added to `simd`
+  constructs (when supported by the compiler). Must be a positive integer
+  (e.g. `-DOMB_SIMDLEN=8`); defaults to `OFF` (clause omitted).
+
 
 ## Running
 

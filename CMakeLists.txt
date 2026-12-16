@@ -62,6 +62,14 @@ find_package(OpenMP
   REQUIRED
 )
 
+# If simdlen is allowed in OpenMP, then force the simdlen to this value.
+# The simdlen modifier has to be a constant.
+set(OMB_SIMDLEN OFF CACHE STRING "The preferred simdlen (positive integer). If not set or FALSE it will not be used.")
+if( "${OMB_SIMDLEN}" MATCHES "^[1-9][0-9]*$" )
+  set(_omb_simdlen ON)
+else()
+  set(_omb_simdlen OFF)
+endif()
 include(cmake/ombOpenMPOptions.cmake)
 
 find_package(MPI

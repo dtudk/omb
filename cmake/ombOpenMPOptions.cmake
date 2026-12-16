@@ -93,8 +93,13 @@ end do
 end")
 check_fortran_source_compiles("${source}" f_omp_simd_simdlen SRC_EXT f90)
 CHECK_PASS_FAIL( f_omp_simd_simdlen )
-if( f_omp_simd_simdlen )
-  list(APPEND OMB_FYPP_FLAGS "-DOMB_OMP_SIMD_SIMDLEN")
+
+# This is tied to the OMB_SIMDLEN argument for the configuration step.
+if( f_omp_simd_simdlen AND _omb_simdlen )
+  message(STATUS "Forcing simdlen(${OMB_SIMDLEN}) clause on simd constructs.")
+  list(APPEND OMB_FYPP_FLAGS "-DOMB_OMP_SIMD_SIMDLEN=${OMB_SIMDLEN}")
+elseif( _omb_simdlen )
+  message(WARNING "OMB_SIMDLEN=${OMB_SIMDLEN} requested, but the compiler does not support the OpenMP simdlen clause; ignoring.")
 endif()
 
 CHECK_START("* has schedule simd modifier (4.5)")
