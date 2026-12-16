@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 
-# Sample script to run analysis of output data from the code.
+"""CLI utility for analyzing and plotting output data from omb benchmarks."""
+
+from __future__ import annotations
 
 import logging
+import re
+import sys
 import typing as T
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from enum import Enum, IntEnum
-from functools import reduce, singledispatch
-from itertools import combinations, permutations
+from functools import singledispatch
+from itertools import permutations
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, Literal
@@ -19,65 +22,59 @@ import numpy as np
 import pandas as pd
 import pyparsing as pp
 import xarray as xr
-from pyparsing.core import Suppress
-from xarray.core.dataset import Dataset
 
-# Check that xarray works!
+# Check that xarray is recent enough for multi-coordinate groupby / Dataset APIs
 try:
-    assert tuple(map(int, xr.__version__.split("."))) >= (2024, 9, 0), "xarray too old!"
+    assert tuple(map(int, xr.__version__.split(".")[:3])) >= (
+        2024,
+        9,
+        0,
+    ), "xarray too old! Require >= 2024.9.0"
 except ValueError:
     pass
 
 _log = logging.getLogger(__name__)
 
-
 XRData: T.TypeAlias = xr.DataArray | xr.Dataset
 XRGroup: T.TypeAlias = xr.core.groupby.DataArrayGroupBy | xr.core.groupby.DatasetGroupBy
-XRDataT = T.TypeVar("T", *T.get_args(XRData))
+XRDataT = T.TypeVar("XRDataT", xr.DataArray, xr.Dataset)
+
+_VALID_SAVE_SUFFIXES: T.Final = {".png", ".svg", ".pdf"}
+_INT_RE: T.Final = re.compile(r"\d+")
 
 
-def isxarrayobject(obj):
-    """Small wrapper for ``isinstance(obj, (xr.{Dataset, DataArray}))``"""
-    return isinstance(obj, (xr.Dataset, xr.DataArray))
+def _extract_ints(value: str) -> list[int]:
+    """Extract all non-negative integer tokens from a place/domain string."""
+    return [int(tok) for tok in _INT_RE.findall(str(value))]
 
 
-def sequence_range(size, step):
-    steps = []
-    for _ in range(size // step):
-        if steps:
-            start = steps[-1].stop
-        else:
-            start = 0
-        stop = min(start + step, size)
-        steps.append(range(start, stop))
-    start = steps[-1].stop
-    if start != size:
-        stop = min(start + step, size)
-        steps.append(range(start, stop))
-    return steps
+def _sample_dataset(ds: XRData | XRGroup) -> XRData:
+    """Return a representative DataArray/Dataset from either `XRData` or `XRGroup`."""
+    if isinstance(ds, XRGroup):
+        first_key = next(iter(ds.groups))
+        return ds[first_key]
+    return ds
 
 
-def add_missing_attrs(ds: xr.Dataset):
-    """Add attributes that are necessary for the complete data-knowledge
+def add_missing_attrs(ds: xr.Dataset) -> xr.Dataset:
+    """Return a shallow copy of `ds` with required metadata attributes populated.
 
-    Currently this will ensure that:
-
-    - ``threads``
-    - ``places``
-
-    are present.
+    Ensures ``threads`` and ``places`` are present in ``ds.attrs``.
     """
-    ds.attrs["threads"] = len(get_place_names(ds))
-    ds.attrs["places"] = get_places(ds)
+    attrs = dict(ds.attrs)
+    attrs["threads"] = len(ds.omb.position_names())
+    if "places" not in attrs:
+        attrs["places"] = get_places(ds)
+    return ds.assign_attrs(attrs)
 
 
 @xr.register_dataset_accessor("omb")
 @xr.register_dataarray_accessor("omb")
 class OMBAccessor:
-    """Accessor for extracting benchmark specific data from the omb-driver utility
+    """Accessor for extracting benchmark-specific data from omb output files.
 
-    This contains a set of coordinates defining their units, and their
-    preferred scale (for plotting).
+    Defines coordinate metadata (dtype, description, unit, preferred plotting
+    scale, and default reduction).
     """
 
     @dataclass
@@ -87,22 +84,30 @@ class OMBAccessor:
         description: str
         unit: Any = None
         scale: str | None = None
+        reduction: str = "max"
 
-        def __eq__(self, value: str, /) -> bool:
-            return self.name == value
+        def __eq__(self, value: object, /) -> bool:
+            if isinstance(value, OMBAccessor.Coord):
+                return self.name == value.name
+            if isinstance(value, str):
+                return self.name == value
+            return NotImplemented
 
-    DATA = [
+    DATA: T.Final = [
         Coord("method", "category", "Method"),
         Coord("kernel", "category", "Kernel"),
         Coord("first_touch", np.uint8, "Parallel first touch", "Y/N"),
         Coord("elem_bytes", np.uint8, "Bytes per element", "B"),
         Coord("size", np.float64, "Memory", "MB", "log"),
-        Coord("time_min", np.float64, "Minimum time", "s", "log"),
-        Coord("time_max", np.float64, "Maximum time", "s", "log"),
-        Coord("time_avg", np.float64, "Average time", "s", "log"),
-        Coord("time_std", np.float64, "Std. time", "s", "log"),
-        Coord("bandwidth_gbs", np.float64, "Bandwidth", "GB/s", "linear"),
-        Coord("gflops", np.float64, "Eff. FLOPS", "G/s", "log"),
+        Coord("nthreads", np.uint16, "Threads", None, "linear"),
+        Coord("cache_tier", "category", "Cache tier"),
+        Coord("topology_class", "category", "Topology"),
+        Coord("time_min", np.float64, "Minimum time", "s", "log", "min"),
+        Coord("time_max", np.float64, "Maximum time", "s", "log", "max"),
+        Coord("time_avg", np.float64, "Average time", "s", "log", "mean"),
+        Coord("time_std", np.float64, "Std. time", "s", "log", "max"),
+        Coord("bandwidth_gbs", np.float64, "Bandwidth", "GB/s", "linear", "max"),
+        Coord("gflops", np.float64, "Eff. FLOPS", "G/s", "log", "max"),
     ]
 
     DIMS: T.Final = ["method", "kernel", "first_touch", "elem_bytes", "size"]
@@ -125,482 +130,388 @@ class OMBAccessor:
 
     @classmethod
     def get_coord(cls, coord: str) -> Coord:
-        """Return the coord object that has the key as `coord`"""
-        position_coords = ["position", "place", "domain"]
-        for position_coord in position_coords:
+        """Return the Coord metadata matching `coord`."""
+        for position_coord in ("position", "place", "domain"):
             if coord.startswith(position_coord):
-                return cls.Coord(position_coord, "category", "Position")
+                return cls.Coord(coord, "category", "Position")
         return cls.DATA[cls.DATA.index(coord)]
 
     @property
     def nthreads(self) -> int:
         """Return number of threads in this run."""
-        return len(self._obj.omb.place_names())
+        return len(self.position_names())
 
     @property
     def nbenchmarks(self) -> int:
-        """Get number of benchmarks"""
-        return len(self._obj["benchmark"])
+        """Return number of benchmark entries."""
+        return self._obj.sizes["benchmark"]
 
     @property
     def npositions(self) -> int:
-        """Return number of threads in this run."""
-        ds: xr.Dataset = self._obj
-        pos_names = ds.omb.position_names()
-        max_pos = 0
-        for pos in pos_names:
-            place_coord = (
-                ds.coords[pos].astype(np.str_).str.split("split", ",").astype(np.int32)
-            )
-            max_pos = max(max_pos, place_coord.max())
-        return int(max_pos) + 1
-
-    def dims_alone(self) -> list[str]:
-        """Return a list of the dimensions that are "singly" defined"""
-        ds: XRData = self._obj
-        dims = []
-        for dim in ds.dims:
-            if len(ds.coords[dim]) == 1:
-                dims.append(dim)
-        return dims
+        """Return total number of integer position IDs (max position ID + 1)."""
+        ds = self._obj
+        max_pos = -1
+        for pos in self.position_names():
+            for val in np.unique(ds.coords[pos].values.astype(str)):
+                nums = _extract_ints(val)
+                if nums:
+                    max_pos = max(max_pos, max(nums))
+        return max_pos + 1
 
     def coords_alone(self) -> list[str]:
-        """Return a list of the coords that are alone."""
-        ds: XRData = self._obj
-        coords = []
-        for coord in ds.coords:
-            if np.unique(ds.coords[coord].data).size == 1:
-                coords.append(coord)
-        return coords
+        """Return coordinate names that have only a single unique value."""
+        ds = self._obj
+        return [
+            coord for coord in ds.coords if np.unique(ds.coords[coord].data).size == 1
+        ]
 
-    def fill_symmetric(self):
-        """Fills in the missing data from a symmetric run"""
+    def reduce_count(self, groupby: list[str]) -> xr.DataArray:
+        """Reduce duplicate entries along `groupby` using the variable's default reduction.
+
+        When cycling placement permutations (``OMP_PLACES``), multiple rows can map
+        to the same ``<position>_count``; this reduces them by max/min/mean according
+        to the DataArray's metric metadata.
+        """
+        da: xr.DataArray = self._obj
+        reduction_name = self.get_coord(str(da.name)).reduction
+        return getattr(da.groupby(groupby), reduction_name)(keep_attrs=True)
+
+    def fill_symmetric(self) -> xr.Dataset:
+        """Fill in missing placement permutations from a symmetric run."""
+        _log.info("filling symmetric data")
         ds: xr.Dataset = self._obj.copy()
+        places = self.position_names()
+        if len(places) < 2:
+            return ds
 
-        nbenchmarks = len(ds.coords["benchmark"])
-        places = ds.omb.domain_names()
-        if not places:
-            places = ds.omb.place_names()
+        place_arrays = [ds.coords[p].values.astype(str) for p in places]
+        row_tuples = list(zip(*place_arrays))
 
-        # Get all unique places
-        def uniq_union(a, b):
-            """Return the union of a and the unique values of `b`"""
-            return np.union1d(a, np.unique(b))
+        tuple_to_indices: dict[tuple[str, ...], list[int]] = {}
+        canonical_to_existing: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+        for idx, tup in enumerate(row_tuples):
+            tuple_to_indices.setdefault(tup, []).append(idx)
+            canonical_to_existing.setdefault(tuple(sorted(tup)), set()).add(tup)
 
-        unique_places = reduce(uniq_union, map(ds.coords.__getitem__, places))
-
-        def get_overlapping_indices(coords, coord_places, linear_place):
-
-            my_iter = zip(coord_places, linear_place)
-
-            # Do a loop over the places for each of the coords
-            # Consider when coord_places = [place_0, place_1]
-            # and linear_place = [0, 1]
-            # Then this will find the indices where we have
-            #   place_0 == 0
-            #   place_1 == 1
-            place, value = next(my_iter)
-
-            idx = (coords[place].values == value).nonzero()[0]
-            for place, value in my_iter:
-                idx = np.intersect1d(idx, (coords[place].values == value).nonzero()[0])
-                if len(idx) == 0:
-                    # quick escape...
-                    break
-
-            return idx
-
-        # Common concatenation kwargs
-        concat_kwargs = dict(dim="benchmark", data_vars="all", coords="all")
-
-        # Convert to object as the length of the strings messes up things
+        # Convert place coords to object dtype so variable string lengths don't truncate
         for place in places:
-            ds.coords[place] = ds.coords[place].astype("O")
+            ds.coords[place] = ds.coords[place].astype(object)
 
-        # Loop over all place combinations.
-        # This will create a lower triangular nested loop on all places.
-        # If places = [0, 1, 2] and we have 2 places(threads)
-        # Then it will create this loop:
-        #  [0, 0]  # will never have a value
-        #  [0, 1]
-        #  [0, 2]
-        #  [1, 1]  # will never have a value
-        #  [1, 2]
-        #  [2, 2]  # will never have a value
-        concat_ds = []
-        for ps in combinations(unique_places, len(places)):
-
-            # Now figure out which combination that has the data!
-            # This is the one that we'll copy out from
-            ps_idx = []
-            for comb in permutations(ps):
-                ps_idx = get_overlapping_indices(ds.coords, places, comb)
-                if len(ps_idx) > 0:
-                    break
-
-            if len(ps_idx) == 0:
-                # We can't find any data-point, skip to next point!
-                continue
-
-            # get first matched data-point
-            sub_ds = ds.isel(benchmark=ps_idx)
-
-            # Now create the combinations
-            for comb in permutations(ps):
-                comb_idx = get_overlapping_indices(ds.coords, places, comb)
-                if len(comb_idx) != 0:
-                    # data-point already there
+        concat_ds = [ds.reset_coords(places)]
+        for canonical, existing in canonical_to_existing.items():
+            template_tup = min(existing)
+            template_ds = ds.isel(benchmark=tuple_to_indices[template_tup])
+            n_rows = template_ds.sizes["benchmark"]
+            for perm in sorted(set(permutations(canonical))):
+                if perm in existing:
                     continue
+                new_coords = {
+                    p: ("benchmark", np.full(n_rows, val, dtype=object))
+                    for p, val in zip(places, perm)
+                }
+                concat_ds.append(
+                    template_ds.assign_coords(new_coords).reset_coords(places)
+                )
 
-                tmp_ds = sub_ds.assign_coords(dict(zip(places, comb)))
+        if len(concat_ds) == 1:
+            ret_ds = ds
+        else:
+            ret_ds = xr.concat(
+                concat_ds, dim="benchmark", data_vars="all", coords="all"
+            ).set_coords(places)
+            ret_ds = ret_ds.assign_coords(
+                benchmark=np.arange(ret_ds.sizes["benchmark"])
+            )
 
-                # Reset coordinates to make it simpler to concatenate.
-                concat_ds.append(tmp_ds.reset_coords(places))
-
-        concat_ds.append(ds.reset_coords(places))
-
-        ret_ds = xr.concat(concat_ds, **concat_kwargs).set_coords(places)
-
-        # Convert back to string (apparently it does not work with astype(category))
         for place in places:
             ret_ds.coords[place] = ret_ds.coords[place].astype(np.str_)
 
         return ret_ds
 
-    def drop_sel(self, coord, value):
-        """Reduce the object to a subset based on the coordinates equal to the value"""
-        ds: xr.Dataset = self._obj
-        values = ds.coords[coord].values
+    def _selection_mask(self, coord: str, value: Any) -> np.ndarray:
+        """Compute boolean mask along `benchmark` for a scalar or slice selection."""
+        values = self._obj.coords[coord].values
         if isinstance(value, slice):
-            start = value.start
-            stop = value.stop
-            if value.step != None:
-                raise NotImplementedError("a defined step is not available")
+            if value.step is not None:
+                raise NotImplementedError("a defined slice step is not supported")
+            start, stop = value.start, value.stop
+            if start is None and stop is None:
+                return np.ones(values.shape, dtype=bool)
             if start is None:
-                idx = np.logical_not(values < stop).nonzero()[0]
-            elif stop is None:
-                idx = np.logical_not(start <= values).nonzero()[0]
-            else:
-                idx = np.logical_not(
-                    np.logical_and(start <= values, values < stop)
-                ).nonzero()[0]
+                return values < stop
+            if stop is None:
+                return start <= values
+            return np.logical_and(start <= values, values < stop)
+        return values == value
 
-        else:
-            idx = np.logical_not(ds.coords[coord].values == value).nonzero()[0]
+    def drop_sel(self, coord: str, value: Any) -> XRData:
+        """Return a subset with entries matching `coord == value` (or in slice) removed."""
+        ds = self._obj
+        _log.info(f"dropping {value!s} from {coord=}")
+        if coord not in ds.coords:
+            _log.info(f"{coord=} not existing in the coordinates, silently continuing")
+            return ds
+        idx = np.logical_not(self._selection_mask(coord, value)).nonzero()[0]
         return ds.isel(benchmark=idx)
 
-    def sel(self, coord, value):
-        """Reduce the object to a subset based on the coordinates equal to the value"""
-        ds: xr.Dataset = self._obj
-        values = ds.coords[coord].values
-        if isinstance(value, slice):
-            start = value.start
-            stop = value.stop
-            if value.step != None:
-                raise NotImplementedError("a defined step is not available")
-            if start is None:
-                idx = (values < stop).nonzero()[0]
-            elif stop is None:
-                idx = (start <= values).nonzero()[0]
-            else:
-                idx = np.logical_and(start <= values, values < stop).nonzero()[0]
-
-        else:
-            idx = (ds.coords[coord].values == value).nonzero()[0]
+    def sel(self, coord: str, value: Any) -> XRData:
+        """Return a subset with entries matching `coord == value` (or in slice)."""
+        _log.info(f"selecting {value!s} from {coord=}")
+        ds = self._obj
+        if coord not in ds.coords:
+            raise click.BadParameter(
+                f"Coordinate '{coord}' not found. Available: {list(ds.coords)}"
+            )
+        idx = self._selection_mask(coord, value).nonzero()[0]
+        if len(idx) == 0:
+            _log.warning(f"selection {coord}={value!s} matched 0 benchmark rows")
         return ds.isel(benchmark=idx)
 
     @property
     def position_name(self) -> str:
-        """Determine the place/domain name and return the corresponding list"""
-        if "place_0" in self._obj.coords:
+        """Return the active position coordinate prefix ('place' or 'domain')."""
+        container = (
+            self._obj.variables
+            if isinstance(self._obj, xr.Dataset)
+            else self._obj.coords
+        )
+        if "place_0" in container:
             return "place"
         return "domain"
 
-    def position_names(self) -> list[str]:
-        """Determine the place/domain name and return the corresponding list"""
-        if "place_0" in self._obj.coords:
-            return self.place_names()
-        return self.domain_names()
+    def position_names(self, **kwargs) -> list[str]:
+        """Return the list of active position coordinate names (`place_*` or `domain_*`)."""
+        if self.position_name == "place":
+            return self.place_names(**kwargs)
+        return self.domain_names(**kwargs)
 
     def place_names(self, force: bool = False) -> list[str]:
-        """Return the place-names of this object"""
+        """Return the ``place_*`` coordinate names of this object."""
         return get_place_names(self._obj, prefix="place", force=force)
 
-    def domain_names(self) -> list[str]:
-        """Return the place-names of this object"""
-        return get_place_names(self._obj, prefix="domain", force=True)
+    def domain_names(self, force: bool = False) -> list[str]:
+        """Return the ``domain_*`` coordinate names of this object."""
+        return get_place_names(self._obj, prefix="domain", force=force)
 
-    def create_position_count_coord(self):
-        """Transpose the 'place/domain' coords and create a sum of the places"""
+    def create_position_count_coord(self) -> xr.Dataset:
+        """Create a `<position>_count` coordinate counting threads per position."""
         ds: xr.Dataset = self._obj
-
         position_name = self.position_name
         position_names = self.position_names()
         max_positions = self.npositions
-        count_places = np.zeros([self.nbenchmarks, max_positions], dtype=np.int32)
+        _log.info(
+            f"create_position_count_coord: with {position_name} and {max_positions}"
+        )
+        count_places = np.zeros((self.nbenchmarks, max_positions), dtype=np.int32)
 
-        # Loop across all unique positions.
-        # This should be an outer loop because a position can be
-        # valid for every different place.
-        for ipos in range(max_positions):
-            str_pos = str(ipos)
-            for position in position_names:
-                idx = ds.coords[position].isin(str_pos)
-                count_places[idx, ipos] += 1
+        for position in position_names:
+            vals = ds.coords[position].values.astype(str)
+            for uniq_val in np.unique(vals):
+                nums = _extract_ints(uniq_val)
+                if not nums:
+                    continue
+                mask = vals == uniq_val
+                for ipos in nums:
+                    count_places[mask, ipos] += 1
 
-        # They should all have run on the same number of positions
-        assert np.all(np.sum(count_places, axis=1) == len(position_names))
-
-        # At this point, count_places has this format:
-        # [
-        #  [<appearences in ID-0>,
-        #   <appearences in ID-1>,
-        #   ...,
-        #   <appearences in ID-N>]
-        # Let's collapse it into a single entry
-        new_count = (
-            xr.DataArray(
-                data=count_places,
-                dims=["benchmark", "counts"],
-                coords=dict(benchmark=ds.coords["benchmark"]),
-            )
-            .astype(np.str_)
-            .str.join(dim="counts", sep=",")
+        # Every benchmark row should assign each thread to at least one position
+        assert np.all(
+            np.sum(count_places, axis=1) >= len(position_names)
+        ), "Found benchmark rows with unassigned thread positions"
+        count_str = np.array(
+            [",".join(row) for row in count_places.astype(np.str_)],
+            dtype=np.str_,
+        )
+        new_count = xr.DataArray(
+            data=count_str,
+            dims=["benchmark"],
+            coords={"benchmark": ds.coords["benchmark"]},
         )
         return ds.assign_coords({f"{position_name}_count": new_count})
 
-    def create_bandwidth_errors(self, coord: str = "bandwidth_gbs"):
-        """Create a new column that contains error-bars in Bandwidth / GBS"""
-        ds = self._obj
-        ds[f"{coord}_err"] = ds[coord] * ds["time_min"] / ds["time_std"]
+    def create_bandwidth_errors(self, coord: str = "bandwidth_gbs") -> xr.Dataset:
+        """Return a copy with a `<coord>_err` variable propagated from timing std."""
+        ds = self._obj.copy()
+        ds[f"{coord}_err"] = ds[coord] * ds["time_std"] / ds["time_min"]
         return ds
 
     @staticmethod
     def read(file: str | Path) -> xr.Dataset:
-        """Read a dataset benchmark and rearrange the indices"""
-
-        # Read the benchmark and don't do anything else.
+        """Read a benchmark file and promote dimension/place columns to coordinates."""
+        _log.info(f"reading benchmark: {file!s}")
         ds = read_benchmark(file)
-
-        # Get the dimensions that we'll use for the coordinates
-        DIMS = ds.omb.DIMS
         places = ds.omb.place_names()
-        ds = ds.set_coords(DIMS + places)
+        ds = ds.set_coords(ds.omb.DIMS + places)
+        ds = ds.assign_coords(
+            nthreads=(
+                "benchmark",
+                np.full(ds.sizes["benchmark"], len(places), dtype=np.uint16),
+            )
+        )
+        return add_missing_attrs(ds)
 
-        # Add some default attributes
-        add_missing_attrs(ds)
-        return ds
-
-    def info(self) -> dict:
-        """Convert the object information into digestible data"""
+    def info(self) -> dict[str, dict[str, Any]]:
+        """Summarize coordinates and data variables in a compact dictionary."""
         ds: xr.Dataset = self._obj
-        info = {}
+        max_list = 9
 
-        MAX_LIST = 9
-
-        # Cycle through data
         def extract_numeric(values):
-            min = values.data.min()
-            max = values.data.max()
-            average = values.data.mean()
             uniq = np.unique(values.data)
-            nuniq = len(uniq)
-            # with few values, we just return the list
-            if nuniq < MAX_LIST:
+            if len(uniq) < max_list:
                 return uniq.tolist()
-            return dict(average=average, min=min, max=max, unique=nuniq)
+            return {
+                "average": float(values.data.mean()),
+                "min": float(values.data.min()),
+                "max": float(values.data.max()),
+                "unique": len(uniq),
+            }
 
         def extract_str(values):
-            uniq = np.unique(values.data)
-            nuniq = len(uniq)
-            # with few values, we just return the list
-            if nuniq < MAX_LIST:
+            uniq = np.unique(values.data.astype(str))
+            if len(uniq) < max_list:
                 return uniq.tolist()
-            return dict(unique=nuniq)
+            return {"unique": len(uniq)}
 
         def extract(values):
             try:
                 if np.issubdtype(values.dtype, np.number):
                     return extract_numeric(values)
-            except:
+            except TypeError:
                 pass
             return extract_str(values)
 
-        coords = {}
-        for coord in ds.coords:
-            coords[coord] = extract(ds.coords[coord])
-
-        info["coords"] = coords
-
-        data = {}
-        for variable, var_data in ds.data_vars.items():
-            data[variable] = extract(var_data)
-        info["variables"] = data
-
-        return info
+        info_dict: dict[str, dict[str, Any]] = {
+            "coords": {coord: extract(ds.coords[coord]) for coord in ds.coords},
+        }
+        if isinstance(ds, xr.Dataset):
+            info_dict["variables"] = {
+                var: extract(var_data) for var, var_data in ds.data_vars.items()
+            }
+        return info_dict
 
 
 def read_benchmark(file: str | Path) -> xr.Dataset:
-    """Reads a benchmark output of the benchmark run"""
+    """Read a whitespace-delimited omb benchmark output file into an xarray Dataset."""
+    with open(file, encoding="utf-8") as fh:
+        first_line = fh.readline().split()
 
-    # first determine the places
-    line = open(file).readline().split()
+    if not first_line:
+        raise click.BadParameter(f"Benchmark file '{file}' is empty.")
 
-    places = line[: -len(xr.Dataset.omb.DATA_COLUMNS)]
+    nplaces = len(first_line) - len(OMBAccessor.DATA_COLUMNS)
+    if nplaces < 0:
+        raise click.BadParameter(
+            f"Benchmark file '{file}' has {len(first_line)} columns, "
+            f"expected at least {len(OMBAccessor.DATA_COLUMNS)}."
+        )
 
-    nplaces = len(places)
     places = [f"place_{i}" for i in range(nplaces)]
-    dtypes = dict((place, str) for place in places)
+    dtypes = {place: str for place in places}
 
     df = pd.read_csv(
         file,
-        sep="\s+",
-        names=places + xr.Dataset.omb.DATA_COLUMNS,
+        sep=r"\s+",
+        names=places + OMBAccessor.DATA_COLUMNS,
         dtype=dtypes,
         index_col=None,
     )
+    df = df.rename_axis("benchmark")
 
-    df.index.rename("benchmark", inplace=True)
-
-    # Try and create a new "size" column based
-    # on rounded to nearest precision
-    # This enables us to do groupby on the size.
+    # Round size to a consistent precision so groupby matches near-identical sizes
     size = df["size"]
     min_size = size.min()
-    precision = min_size / 1000
-    decimals = int(np.log10(1 / precision))
-    df["size"] = size.round(decimals)
+    if min_size > 0:
+        precision = min_size / 1000
+        decimals = max(0, int(np.ceil(np.log10(1.0 / precision))))
+        df["size"] = size.round(decimals)
 
-    # Ensure all of the details are categories
-    omb_access = xr.Dataset.omb
-    conv = dict(zip(omb_access.DATA_COLUMNS, omb_access.DATA_DTYPES))
-    conv.update(dict(map(lambda x: (x, "category"), places)))
+    conv: dict[str, Any] = dict(zip(OMBAccessor.DATA_COLUMNS, OMBAccessor.DATA_DTYPES))
+    conv.update({place: "category" for place in places})
     df = df.astype(conv)
 
     return df.to_xarray()
 
 
-def merge_files(files: list[str | Path], reader=read_benchmark) -> xr.Dataset:
-    """Read a list of files and merge them into a single dataarray"""
+def _concat_experiments(dss: Sequence[xr.Dataset]) -> xr.Dataset:
+    """Concatenate datasets along `benchmark`, handling differing thread counts cleanly."""
+    if len(dss) == 1:
+        return dss[0]
 
-    # Read in the files, do some checks, and then merge them
-    dss = [xr.DataArray.omb.read(file) for file in files]
+    pos_sets = [tuple(ds.omb.position_names()) for ds in dss]
+    if len(set(pos_sets)) > 1:
+        # Different thread counts: drop per-thread place/domain coords and keep `nthreads`
+        cleaned = [ds.drop_vars(ds.omb.position_names(), errors="ignore") for ds in dss]
+        ds = xr.concat(cleaned, dim="benchmark", data_vars="all", coords="all")
+        ds = ds.assign_coords(benchmark=np.arange(ds.sizes["benchmark"]))
+        return ds
 
-    # Merge all data-stuff
     ds = xr.concat(dss, dim="benchmark", data_vars="all", coords="all")
-
-    return ds
-
-
-def _kill(ds: xr.Dataset) -> None:
-    """Die, mainly used for debugging purposes in combination with ``.pipe(_kill)``"""
-    import sys
-
-    sys.exit(0)
+    ds = ds.assign_coords(benchmark=np.arange(ds.sizes["benchmark"]))
+    return add_missing_attrs(ds)
 
 
-def _debug(msg: T.Any, print_ds: bool = False):
-    """Debug by printing additional text, used in a ``.pipe(_debug("hello"))`` call"""
-
-    def func(ds):
-        if msg in ("pack_affinities", "to_xarray"):
-            print()
-            print(msg)
-            print(ds)
-        return ds
-        print()  # newline
-        print(msg)
-        # print(ds.coords)
-        if print_ds:
-            print(ds)
-        return ds
-
-    return func
+def merge_files(
+    files: Sequence[str | Path],
+    reader: Callable[[str | Path], xr.Dataset] = OMBAccessor.read,
+) -> xr.Dataset:
+    """Read and concatenate one or more benchmark files along `benchmark`."""
+    dss = [reader(file) for file in files]
+    return _concat_experiments(dss)
 
 
-def argsort_places(places) -> np.ndarray:
-    """Return the indices that sorts a `places` list
+def argsort_places(places: Sequence[Any]) -> np.ndarray:
+    """Return sort indices for a sequence of place/domain specifications.
 
-    A place is a comma-separated specification.
+    Entries are sorted numerically by their constituent integer IDs; shorter
+    specifications sort before longer ones with the same prefix.
 
     Examples
     --------
-
-    Always sort according to the first thread placement:
-
-    >>> places = ["0,4", "2,3", "2,1", "2"]
-    >>> sorted_places(places)
-    ['0,4', '2', '2,1', '2,3']
+    >>> places = ["12", "0,4", "2,3", "2,1", "2"]
+    >>> [places[i] for i in argsort_places(places)]
+    ['0,4', '2', '2,1', '2,3', '12']
     """
-    import re
+    if len(places) == 0:
+        return np.array([], dtype=np.intp)
 
-    def convchar(arg):
-        """Convert all arguments from chars to commas"""
-        return re.sub(r"[^0-9]", ",", re.sub(r"^[^0-9.]", "", arg))
+    split_places = [_extract_ints(place) for place in places]
+    n_places = max((len(p) for p in split_places), default=0)
+    if n_places == 0:
+        return np.argsort(np.asarray(places, dtype=str))
 
-    # split the keys
-    split_places = [list(map(int, convchar(place).split(","))) for place in places]
-
-    # Count maximum number of places per place
-    n_places = max([len(place) for place in split_places])
-
-    # Expand split_places with the fill value for each placement
-    # We use -1 one so entries with fewer places are *better*
-    def expand(lst, fill: int = -1):
-        if len(lst) < n_places:
-            return lst + [fill] * (n_places - len(lst))
-        return lst
-
-    split_places = [expand(lst) for lst in split_places]
-    # split_places = [x for x in np.array(split_places).T]
-    split_places = np.array(split_places).T
-
-    # reverse since lexsort does *last* first
-    return np.lexsort(split_places[::-1])
+    padded = np.array(
+        [lst + [-1] * (n_places - len(lst)) for lst in split_places],
+        dtype=np.int64,
+    ).T
+    return np.lexsort(padded[::-1])
 
 
-def seq_remove(seq: list | tuple | set | dict, items) -> T.Any:
-    """Remove `items` from `lst`, if they are there.
-
-    This is a small utility for condensing the Python
-    try ... except ... clause.
-    """
-    obj = type(seq)
+def seq_remove(seq: list | tuple | set | dict, items: Sequence[Any]) -> Any:
+    """Return a copy of `seq` with any elements in `items` removed."""
+    obj_type = type(seq)
+    item_set = set(items)
     if isinstance(seq, (list, tuple, set)):
-        return obj(filter(lambda x: x not in items, seq))
-
-    # we assume it is some dict-type
-    return obj(filter(lambda x: x[0] not in items, seq.items()))
+        return obj_type(x for x in seq if x not in item_set)
+    return obj_type((k, v) for k, v in seq.items() if k not in item_set)
 
 
-def _get_grouper_coords(groupers):
-    """Return a list of Coord classes with descriptions etc."""
-
-    def get_coord(group):
-        name = group.name
+def _get_grouper_coords(groupers) -> list[OMBAccessor.Coord]:
+    """Return `Coord` metadata objects for each xarray grouper."""
+    coords = []
+    for grouper in groupers:
+        name = grouper.name
         try:
-            return OMBAccessor.get_coord(name)
+            coords.append(OMBAccessor.get_coord(name))
         except ValueError:
-            # We have to create a fake one
-            return OMBAccessor.Coord(name, name, name)
-
-    coords = list(map(get_coord, groupers))
-
+            coords.append(OMBAccessor.Coord(name, name, name))
     return coords
 
 
-def _coords_to_description(coords):
-    if len(coords) == 0:
-        return ""
-    elif len(coords) > 1:
-        description_str = ", ".join([coord.description for coord in coords])
-    else:
-        description_str = coords[0].description
-
-    return description_str
+def _coords_to_description(coords: Sequence[OMBAccessor.Coord]) -> str:
+    return ", ".join(coord.description for coord in coords)
 
 
-def _coord_index(coords: list[OMBAccessor.Coord], name: str | None) -> int:
+def _coord_index(coords: Sequence[OMBAccessor.Coord], name: str | None) -> int:
     if name is None:
         return -1
     for i, coord in enumerate(coords):
@@ -609,7 +520,9 @@ def _coord_index(coords: list[OMBAccessor.Coord], name: str | None) -> int:
     return -1
 
 
-def _coord_indices(coords: list[OMBAccessor.Coord], names: list[str]) -> list[int]:
+def _coord_indices(
+    coords: Sequence[OMBAccessor.Coord], names: Sequence[str | None]
+) -> list[int]:
     idxs = []
     for name in names:
         idx = _coord_index(coords, name)
@@ -618,369 +531,94 @@ def _coord_indices(coords: list[OMBAccessor.Coord], names: list[str]) -> list[in
     return idxs
 
 
-def _remove_indices(values, idxs: list[int]) -> list:
+def _remove_indices(values: Any, idxs: Sequence[int]) -> list[Any]:
     if not idxs:
         return values
     if not isinstance(values, tuple):
         values = (values,)
-    new_v = []
-    for i, v in enumerate(values):
-        if i not in idxs:
-            new_v.append(v)
-    return new_v
+    idx_set = set(idxs)
+    return [v for i, v in enumerate(values) if i not in idx_set]
 
 
-def _values_to_title(value):
+def _values_to_title(value: Any, delim: str = ", ") -> str:
     if isinstance(value, (list, tuple)):
-        value_str = ", ".join([str(v) for v in value])
-    else:
-        value_str = str(value)
-
-    return value_str
+        return delim.join(map(str, value))
+    return str(value)
 
 
 @singledispatch
-def sorted_places(places) -> list:
-    """Return a places list where the entries are sorted
-
-    A place is a comma-separated specification.
-
-    Examples
-    --------
-
-    Always sort according to the first thread placement:
-
-    >>> places = ["0,4", "2,3", "2,1", "2"]
-    >>> sorted_places(places)
-    ['0,4', '2', '2,1', '2,3']
-    """
+def sorted_places(places: Sequence[Any]) -> list[Any]:
+    """Return a place list sorted numerically by constituent placement IDs."""
     idx = argsort_places(places)
     return [places[i] for i in idx]
 
 
-@sorted_places.register
-def _(da: XRData) -> XRDataT:
-    """Returns `da` after having converted the `affinities` coordinate into separate
-    coordinates.
-
-    It also sorts each of the placements so that the data ordering is consistent.
-    """
-    place_names = get_place_names(da)
-
-    # Now sort each place_name individually
-    isel = {}
-    for place in place_names:
-        isel[place] = argsort_places(da.coords[place].values)
-
-    return da.isel(isel)
+@sorted_places.register(xr.DataArray)
+@sorted_places.register(xr.Dataset)
+def _(da: XRDataT) -> XRDataT:
+    """Sort any active place/domain dimensions on an xarray object."""
+    isel = {
+        place: argsort_places(da.coords[place].values)
+        for place in da.omb.position_names()
+        if place in da.dims
+    }
+    return da.isel(isel) if isel else da
 
 
-def squeeze_coords(dx: type[XRDataT], coords: Sequence[str]) -> XRDataT:
-    """Squeeze coordinates that have length 1 and in list `coords`
-
-    Will remove any coordinates in `coords` with size 1.
-
-    Parameters
-    ----------
-    dx :
-        xarray data object
-    coords :
-        a sequence of strings for coordinate names that will be checked.
-
-    Returns
-    -------
-    type(d) :
-        a new data object with the len 1 coordinates moved to the attributes.
-    """
+def squeeze_coords(dx: XRDataT, coords: Sequence[str]) -> XRDataT:
+    """Move length-1 coordinates in `coords` into `dx.attrs` and drop them."""
+    new_attrs = dict(dx.attrs)
+    to_drop = []
     for coord in coords:
         uniq_coord = np.unique(dx[coord].data)
         if len(uniq_coord) == 1:
-            dx.attrs[coord] = uniq_coord[0]
-            dx = dx.reset_coords(coord, drop=True)
-    return dx
+            new_attrs[coord] = uniq_coord[0]
+            to_drop.append(coord)
+    if not to_drop:
+        return dx
+    return dx.reset_coords(to_drop, drop=True).assign_attrs(new_attrs)
 
 
-def squeeze_dims(dx: type[XRDataT], dims: Sequence[str]) -> XRDataT:
-    """Squeeze dims that have length 1 and in list `dims`
+def get_place_names(
+    dx: XRData, prefix: str = "place", force: bool = False
+) -> list[str]:
+    """Retrieve placement coordinate names ``[f"{prefix}_0", ..., f"{prefix}_{n-1}"]``."""
+    if not force and "thread" in dx.sizes:
+        threads = dx.sizes["thread"]
+        return [f"{prefix}_{i}" for i in range(threads)]
 
-    Will remove any dimensions in `dims` with size 1.
-
-    Parameters
-    ----------
-    dx :
-        xarray data object
-    dims :
-        a sequence of strings for dimension names that will be checked.
-
-    Returns
-    -------
-    type(d) :
-        a new data object with the len 1 dimensions removed.
-    """
-    for dim in dims:
-        if dim in dx.sizes:
-            if dx.sizes[dim] == 1:
-                dx = dx.squeeze(dim)
-    return dx
-
-
-def coords2attrs(dx: type[XRDataT], coords: Sequence[str]) -> XRDataT:
-    """Convert coordinates to attributes so they won't be part of conversions to other
-    data-formats"""
-    for coord in coords:
-        dx.attrs[coord] = dx.coords[coord].values
-    return dx.drop_vars(coords)
-
-
-def get_place_names(dx: XRData, prefix: str = "place", force: bool = False) -> list:
-    r"""Retrieve a unique set of names for placement variables.
-
-    For a dataset runned with :math:`n` threads, this will return a list of
-    :math:`n` names.
-
-    The list of places will be formatted as:
-
-    >>> [f"place_{thread_id}" for thread_id in range(threads)]
-    """
+    container = dx.variables if isinstance(dx, xr.Dataset) else dx.coords
     threads = 0
-    if force:
-        pass  # just skip through
-    elif "thread" in dx.dims:
-        threads = dx.dims["thread"]
-
-    elif "threads" in dx.attrs:
-        threads = dx.attrs["threads"]
-
-    elif hasattr(dx, "variables"):
-        # manual discovery
-        threads = 0
-        while f"{prefix}_{threads}" in dx.variables:
-            threads += 1
-
-    if threads == 0:
-        # manual discovery
-        while f"{prefix}_{threads}" in dx.coords:
-            threads += 1
-
-    place_names = [f"{prefix}_{i}" for i in range(threads)]
-    return place_names
+    while f"{prefix}_{threads}" in container:
+        threads += 1
+    return [f"{prefix}_{i}" for i in range(threads)]
 
 
-def get_places(dx: XRData) -> list:
-    """For all values of places, create a unique set of the places
-
-    Additionally the places will be sorted using `np.lexsort` to account for
-    places with multiple available placements.
-
-    See Also
-    --------
-    sorted_places : the sorting algorithm once the unique places have been created
-    """
-    # Get the places, and split them.
-    place_names = get_place_names(dx, force=True)
-
-    # Collect the unique names
-    places = set()
+def get_places(dx: XRData) -> list[str]:
+    """Collect and numerically sort all unique place/domain values in `dx`."""
+    place_names = dx.omb.position_names(force=True)
+    places: set[str] = set()
     for place in place_names:
-        places |= set(dx.coords[place].values)
-
-    # Convert to list
-    places = list(places)
-
-    return sorted_places(places)
-
-
-def join_coords(
-    dx: XRData, coords: Sequence[str], sep: str = " ", edgeitems: int = 2
-) -> np.ndarray:
-    """Join specific coordinates into a single coordinate element"""
-    join_coords = [dx.coords[coord] for coord in coords]
-
-    if edgeitems > 0 and len(join_coords) > edgeitems * 2 + 1:
-        join_coords = join_coords[:edgeitems] + ["..."] + join_coords[-edgeitems:]
-
-    tmp = []
-    for jc in join_coords[:-1]:
-        tmp.append(jc.astype(object) + sep)
-    join_coords = tmp + [join_coords[-1]]
-
-    # Merge the data
-    join_coords = np.sum(join_coords, axis=0).astype(str, copy=False)
-
-    return join_coords
-
-
-def join_place_names(dx: XRData, sep: str = " ", edgeitems: int = 2) -> np.ndarray:
-    """Join all combinations of places into a single place
-
-    This will thus encompass all places into a single place array.
-
-    E.g. ``place_0 = ['0', '1']`` and ``place_1 = ['3', '2']``
-    will return ``['0 3', '1 2']``.
-
-    This allows one to manage plots in meaningful ways, but is also powerful
-    to create coordinates based on exact thread placements across all threads.
-
-    Parameters
-    ----------
-    dx :
-        the dataobject to work on
-    sep:
-        the separator used when joining the data variables.
-    edgeitems:
-        only concatenate the first and last `edgeitems` into a single entry.
-        Add `"..."` in the middle.
-
-    See Also
-    --------
-    get_place_names : method used to retrieve all the names of places
-    """
-    place_names = get_place_names(dx)
-
-    return join_coords(dx, place_names, sep=sep, edgeitems=edgeitems)
-
-
-class CacheLevel(IntEnum):
-    """Enum representing cache levels"""
-
-    L1 = 1
-    L2 = 2
-    L3 = 3
-    L4 = 4
-
-
-class CacheType(Enum):
-    """Enum representing cache types"""
-
-    DATA = "data"
-    INSTRUCTION = "instruction"
-    UNIFIED = "unified"
-
-
-@dataclass
-class CPUCacheInfo:
-    """
-    A class to store CPU cache information.
-
-    Attributes:
-        level: Cache level (L1, L2, L3, L4)
-        cache_type: Type of cache (data, instruction, or unified)
-        size_kb: Cache size in kilobytes
-        all_size_kb: Full cache size in kilobytes
-        line_size: Cache line size in bytes (typically 64)
-        associativity: Cache associativity (e.g., 8-way, 16-way)
-        shared_cores: Number of CPU cores sharing this cache
-        latency_cycles: Access latency in CPU cycles
-        write_policy: Write policy (e.g., "write-back", "write-through")
-        replacement_policy: Replacement policy (e.g., "LRU", "pseudo-LRU")
-    """
-
-    level: CacheLevel
-    cache_type: CacheType
-    size_kb: float
-    shared_cores: int
-    line_size: int = 64
-    associativity: int = 8
-    all_size_kb: float | None = None
-
-    def __post_init__(self):
-        """Validate cache information after initialization"""
-        if self.size_kb <= 0:
-            raise ValueError("Cache size must be positive")
-        if self.shared_cores <= 0:
-            raise ValueError("Number of shared cores must be positive")
-        if self.line_size <= 0:
-            raise ValueError("Cache line size must be positive")
-        if self.all_size_kb is None:
-            self.all_size_kb = self.shared_cores * self.size_kb
-
-    @property
-    def size_mb(self) -> float:
-        """Return cache size in megabytes"""
-        return self.size_kb / 1024
-
-    @property
-    def size_bytes(self) -> int:
-        """Return cache size in bytes"""
-        return self.size_kb * 1024
-
-    def __str__(self) -> str:
-        """Human-readable representation"""
-        return (
-            f"{self.level.name} {self.cache_type.value} cache: "
-            f"{self.size_kb}KB, {self.associativity}-way, "
-            f"shared by {self.shared_cores} core(s)"
-        )
-
-    def __gt__(self, other):
-        return self.level > other.level
-
-    def __lt__(self, other):
-        return self.level < other.level
-
-    def __eq__(self, other):
-        return self.level == other.level
-
-
-def parse_lscpu_c(text):
-    """Parses the `lscpu -C` output in a consistent manner."""
-    columns = None
-    caches = []
-    column_idx = {}
-    for line in text.splitlines():
-        fields = line.split()
-        if not fields:
-            continue
-
-        if line.startswith("NAME"):
-            columns = fields
-            column_idx = dict((col, i) for i, col in enumerate(columns))
-            continue
-
-        # We are ready to parse!
-        level = fields[column_idx["LEVEL"]]
-        one_size = parse_size(fields[column_idx["ONE-SIZE"]])
-        all_size = parse_size(fields[column_idx["ALL-SIZE"]])
-        shared_cores = int(round(all_size / one_size))
-        associativity = int(fields[column_idx["WAYS"]])
-        type = fields[column_idx["TYPE"]]
-        level = fields[column_idx["LEVEL"]]
-        line_size = int(fields[column_idx["COHERENCY-SIZE"]])
-        caches.append(
-            CPUCacheInfo(
-                CacheLevel["L" + level],
-                cache_type=CacheType[type.upper()],
-                size_kb=one_size,
-                all_size_kb=all_size,
-                line_size=line_size,
-                associativity=associativity,
-                shared_cores=shared_cores,
-            )
-        )
-    return caches
+        places.update(map(str, dx.coords[place].values))
+    return sorted_places(list(places))
 
 
 def parse_size(
     size: str, default: Literal["B", "KB", "MB", "GB", "TB"] | None = None
 ) -> float:
-    """Parse a size K|M|G into kB"""
-
-    # Create the float word
+    """Parse a byte-size string (e.g. '48KB', '1.3MB', '2G') into kilobytes."""
     p_int = pp.Word(pp.nums)
     p_float = pp.Combine(p_int + "." + pp.Optional(p_int))
-
     number = pp.Or([p_int, p_float]).add_parse_action(lambda toks: float(toks[0]))
 
-    if default is None:
-        default = "none"
-    default = default.upper()
+    default_upper = default.upper() if default is not None else None
 
-    def suppress_suffixes(*suffixes):
-        suffixes = [pp.Suppress(pp.CaselessLiteral(suffix)) for suffix in suffixes]
-        match = pp.MatchFirst(suffixes)
-        if suffixes[0] == default:
-            return pp.Optional(match)
-        return match
+    def suppress_suffixes(*suffixes: str):
+        is_default = default_upper in (s.upper() for s in suffixes)
+        match = pp.MatchFirst(
+            [pp.Suppress(pp.CaselessLiteral(suffix)) for suffix in suffixes]
+        )
+        return pp.Optional(match) if is_default else match
 
     b = number.copy().add_parse_action(lambda toks: toks[0] / 1024) + suppress_suffixes(
         "B"
@@ -998,21 +636,141 @@ def parse_size(
         lambda toks: toks[0] * 1024**3
     ) + suppress_suffixes("TB", "T")
 
-    return (mb | gb | tb | kb | b)[1].parse_string(size)[0]
+    # Place any optional-suffix default rule last so explicit suffixes match first
+    rules = [("MB", mb), ("GB", gb), ("TB", tb), ("KB", kb), ("B", b)]
+    ordered = [r for name, r in rules if name != default_upper] + [
+        r for name, r in rules if name == default_upper
+    ]
+    return pp.MatchFirst(ordered).parse_string(size.strip(), parse_all=True)[0]
 
 
-@dataclass
-class CPUInfo:
-    cores: int = 1
-    threads: int = 1
-    caches: CPUCacheInfo | None = None
-    sockets: int = 1
+def _parse_domain_spec(domains_spec: str, max_res: int) -> list[np.ndarray]:
+    """Parse an OMP_PLACES-style domain specification into lists of place IDs.
+
+    Supports OpenMP ``start:length[:stride]`` intervals, braced groups
+    ``{...}[:num-places[:stride]]``, and implicit continuation ranges
+    ``:length[:stride]`` / ``::stride``.
+    """
+    pint = pp.Word(pp.nums).add_parse_action(lambda toks: int(toks[0]))
+    COLON = pp.Suppress(":")
+    LBRACE, RBRACE = pp.Literal.using_each("{}")
+    NOT_BRACES = pp.NotAny(pp.Or([LBRACE, RBRACE]))
+
+    def OrGroups(*exprs):
+        return pp.Or([pp.Group(expr) for expr in exprs])
+
+    cur_res = -1
+
+    def make_range(start: int, length: int, stride: int) -> list[int]:
+        nonlocal cur_res
+        if length <= 0 or stride <= 0:
+            raise click.BadParameter(
+                f"Invalid domain interval (start={start}, length={length}, stride={stride}); "
+                "length and stride must be positive."
+            )
+        res = [start + i * stride for i in range(length)]
+        cur_res = max(max(res), cur_res)
+        return res
+
+    def res_start_len_stride(toks):
+        start, length, stride = toks
+        return make_range(start, length, stride)
+
+    def res_start_len(toks):
+        start, length = toks
+        return make_range(start, length, 1)
+
+    def res_len_stride(toks):
+        length, stride = toks
+        return make_range(cur_res + 1, length, stride)
+
+    def res_len(toks):
+        return make_range(cur_res + 1, toks[0], 1)
+
+    def res_stride_to_end(toks):
+        nonlocal cur_res
+        stride = toks[0]
+        if stride <= 0:
+            raise click.BadParameter("Domain stride must be positive.")
+        res = list(range(cur_res + 1, max_res, stride))
+        if not res:
+            raise click.BadParameter(
+                "Unspecified domain stride resulting in a domain of 0 places."
+            )
+        cur_res = max(max(res), cur_res)
+        return res
+
+    res = pint("res")
+    res_interval = OrGroups(
+        (res + COLON + pint("length") + COLON + pint("stride")).add_parse_action(
+            res_start_len_stride
+        )
+        | (res + COLON + pint("length")).add_parse_action(res_start_len)
+        | res,
+        (COLON + pint("length") + COLON + pint("stride")).add_parse_action(
+            res_len_stride
+        )
+        | (COLON + pint("length")).add_parse_action(res_len),
+        (COLON + COLON + pint("stride")).add_parse_action(res_stride_to_end),
+    )("res-interval")
+    res_list = pp.DelimitedList(res_interval, delim="," + NOT_BRACES)
+
+    place = pp.nested_expr(LBRACE, RBRACE, content=res_list)("place")
+    p_interval = (
+        OrGroups(
+            place + pp.Group(COLON + COLON + pint("stride")),
+            place + pp.Group(COLON + pint("num-places") + COLON + pint("stride"))
+            | place + pp.Group(COLON + pint("num-places")),
+        )
+        | place
+    )("p-interval")
+
+    grammar = pp.DelimitedList(p_interval | res_interval, delim=",")
+
+    def extract_domain(result) -> np.ndarray:
+        flat: list[int] = []
+        for item in result:
+            if isinstance(item, (list, pp.ParseResults)):
+                flat.extend(int(x) for x in item)
+            else:
+                flat.append(int(item))
+        return np.array(flat, dtype=np.int32)
+
+    place_domains: list[np.ndarray] = []
+    _log.info(f"domains_grammar: {domains_spec}")
+    for i, result in enumerate(grammar.parse_string(domains_spec, parse_all=True), 1):
+        _log.info(f"domains_grammar[{i}]: {result}")
+        if isinstance(result[0], pp.ParseResults):
+            if not isinstance(result[0][0], pp.ParseResults):
+                place_domains.append(extract_domain(result))
+            else:
+                assert len(result) == 2
+                domain = extract_domain(result[0])
+                cur_res = max(cur_res, int(domain.max()))
+                stride = len(domain)
+                strides = result[1]
+                if "stride" in strides:
+                    stride = strides["stride"]
+                if "num-places" in strides:
+                    num_places = strides["num-places"]
+                else:
+                    num_places = max(
+                        1, (max_res - int(domain.min()) + stride - 1) // stride
+                    )
+
+                for dist in range(num_places):
+                    place_domains.append(domain + dist * stride)
+                    max_res = max(max_res, int(place_domains[-1].max()) + 1)
+            max_res = max(max_res, int(place_domains[-1].max()) + 1)
+        else:
+            place_domains.append(np.array(list(result), dtype=np.int32))
+
+    return place_domains
 
 
-# Ensure our context has the obj as a dictionary
 @dataclass
 class ExperimentStack:
-    experiments: list[XRData] = field(default_factory=list)
+    experiments: list[XRData | XRGroup] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.experiments)
@@ -1020,48 +778,266 @@ class ExperimentStack:
     def __iter__(self):
         yield from self.experiments
 
-    def push(self, experiment: XRData) -> None:
-        """Push an experiment to the stack"""
+    def push(self, experiment: XRData | XRGroup) -> None:
+        """Push an experiment or GroupBy onto the stack."""
         self.experiments.append(experiment)
+        dims = getattr(experiment, "dims", type(experiment).__name__)
+        _log.info(f"experiment_stack: pushed[{len(self.experiments)}] dims={dims}")
 
-    def pop(self):
-        """Pops the latest experiment off the stack"""
+    def pop(self) -> XRData | XRGroup:
+        """Pop the latest experiment off the stack."""
+        if not self.experiments:
+            raise click.UsageError("Cannot pop from an empty experiment stack.")
+        _log.info(f"experiment_stack: popping experiment {len(self.experiments) - 1}")
         return self.experiments.pop()
 
     @property
-    def experiment(self) -> XRData:
-        """Returns the latest experiment off the stack"""
+    def experiment(self) -> XRData | XRGroup:
+        """Return the latest experiment on the stack."""
+        if not self.experiments:
+            raise click.UsageError("No experiment on stack.")
         return self.experiments[-1]
+
+
+@dataclass(frozen=True)
+class CacheSpec:
+    """Single CPU cache level parsed from CLI input (stored in MB to match `size`)."""
+
+    level: int
+    raw: str
+    size_mb: float
+
+    @property
+    def label(self) -> str:
+        return f"L{self.level}"
+
+    @property
+    def annotation(self) -> str:
+        return f"{self.label}\n{self.raw}"
+
+
+def _parse_caches_option(
+    ctx: click.Context | None, param: click.Parameter | None, values: tuple[str, ...]
+) -> list[CacheSpec]:
+    """Parse one or more cache size lists into ordered `CacheSpec` entries (L1, L2, ...)."""
+    tokens: list[str] = []
+    for item in values:
+        tokens.extend(tok for tok in re.split(r"[,;\s]+", item.strip()) if tok)
+
+    caches: list[CacheSpec] = []
+    for level, tok in enumerate(tokens, start=1):
+        try:
+            size_mb = parse_size(tok, default="MB") / 1024.0
+        except pp.ParseException as exc:
+            raise click.BadParameter(
+                f"Invalid cache size '{tok}'. Expected e.g. '48KB', '1.3MB', '12MB'."
+            ) from exc
+        if size_mb <= 0:
+            raise click.BadParameter(f"Cache size '{tok}' must be positive.")
+        if caches and size_mb < caches[-1].size_mb:
+            _log.warning(
+                f"cache sizes are not in ascending order: "
+                f"{caches[-1].label}={caches[-1].raw} > L{level}={tok}"
+            )
+        caches.append(CacheSpec(level=level, raw=tok, size_mb=size_mb))
+    return caches
+
+
+def _cache_level_tag(size_mb: float, caches: Sequence[CacheSpec]) -> str:
+    """Return the first cache level that fits `size_mb`, or `>L<n>` if larger than all."""
+    for cache in caches:
+        if size_mb <= cache.size_mb:
+            return cache.label
+    return f">{caches[-1].label}"
+
+
+def _cache_tier_order(caches: Sequence[CacheSpec]) -> list[str]:
+    """Return ordered human-readable cache tier labels (L1, L2, ..., >Ln)."""
+    labels = [f"{c.label} (≤{c.raw})" for c in caches]
+    labels.append(f">{caches[-1].label} (>{caches[-1].raw})")
+    return labels
+
+
+def _cache_tier_label(size_mb: float, caches: Sequence[CacheSpec]) -> str:
+    """Return the human-readable cache tier label for `size_mb`."""
+    for cache in caches:
+        if size_mb <= cache.size_mb:
+            return f"{cache.label} (≤{cache.raw})"
+    return f">{caches[-1].label} (>{caches[-1].raw})"
+
+
+def _assign_cache_tier(ds: XRDataT, caches: Sequence[CacheSpec]) -> XRDataT:
+    """Attach a `cache_tier` coordinate classifying each benchmark row's `size`."""
+    sizes = ds.coords["size"].values
+    tiers = np.array(
+        [_cache_tier_label(float(s), caches) for s in sizes], dtype=np.str_
+    )
+    return ds.assign_coords(cache_tier=("benchmark", tiers))
+
+
+@dataclass
+class _FacetPlot:
+    """Lightweight matplotlib FacetGrid container compatible with `_iter_and_plot`."""
+
+    fig: Any
+    axs: np.ndarray
+    name_dicts: np.ndarray
+
+
+def _make_facet_plot(
+    col_vals: list[Any] | None,
+    row_vals: list[Any] | None,
+    col_name: str | None = None,
+    row_name: str | None = None,
+    *,
+    sharex: bool = True,
+    sharey: bool = True,
+    panel_width: float = 4.2,
+    panel_height: float = 3.4,
+) -> _FacetPlot:
+    """Create a matplotlib figure + 2D axes/name_dicts grid for faceted custom plots."""
+    if col_vals is None and row_vals is None:
+        fig, ax = plt.subplots(figsize=(panel_width * 1.45, panel_height * 1.3))
+        axs = np.array([[ax]], dtype=object)
+        name_dicts = np.array([[{}]], dtype=object)
+        return _FacetPlot(fig=fig, axs=axs, name_dicts=name_dicts)
+
+    if row_vals is None and col_vals is not None:
+        n = len(col_vals)
+        ncols = max(1, int(n**0.5 + 0.51))
+        nrows = int(np.ceil(n / ncols))
+        fig, raw_axs = plt.subplots(
+            nrows,
+            ncols,
+            figsize=(panel_width * ncols, panel_height * nrows),
+            sharex=sharex,
+            sharey=sharey,
+            squeeze=False,
+        )
+        name_dicts = np.full((nrows, ncols), None, dtype=object)
+        for idx, ax in enumerate(raw_axs.flat):
+            if idx < n:
+                r, c = divmod(idx, ncols)
+                name_dicts[r, c] = {col_name: col_vals[idx]}
+                ax.set_title(f"{col_name} = {col_vals[idx]}")
+            else:
+                ax.set_visible(False)
+        return _FacetPlot(fig=fig, axs=raw_axs, name_dicts=name_dicts)
+
+    if col_vals is None and row_vals is not None:
+        nrows = len(row_vals)
+        fig, raw_axs = plt.subplots(
+            nrows,
+            1,
+            figsize=(panel_width * 1.45, panel_height * nrows),
+            sharex=sharex,
+            sharey=sharey,
+            squeeze=False,
+        )
+        name_dicts = np.full((nrows, 1), None, dtype=object)
+        for r, rv in enumerate(row_vals):
+            name_dicts[r, 0] = {row_name: rv}
+            raw_axs[r, 0].set_title(f"{row_name} = {rv}")
+        return _FacetPlot(fig=fig, axs=raw_axs, name_dicts=name_dicts)
+
+    assert col_vals is not None and row_vals is not None
+    nrows, ncols = len(row_vals), len(col_vals)
+    fig, raw_axs = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(panel_width * ncols, panel_height * nrows),
+        sharex=sharex,
+        sharey=sharey,
+        squeeze=False,
+    )
+    name_dicts = np.full((nrows, ncols), None, dtype=object)
+    for r, rv in enumerate(row_vals):
+        for c, cv in enumerate(col_vals):
+            name_dicts[r, c] = {row_name: rv, col_name: cv}
+            raw_axs[r, c].set_title(f"{row_name} = {rv}, {col_name} = {cv}")
+    return _FacetPlot(fig=fig, axs=raw_axs, name_dicts=name_dicts)
+
+
+_DATA_METRIC_NAMES: T.Final = {
+    "time_min",
+    "time_max",
+    "time_avg",
+    "time_std",
+    "bandwidth_gbs",
+    "gflops",
+}
+
+
+def _baseline_meta(obj: XRData) -> dict[str, Any] | None:
+    """Return baseline normalization metadata if present on `obj.attrs`."""
+    meta = obj.attrs.get("baseline")
+    return meta if isinstance(meta, dict) else None
+
+
+def _metric_display(da: XRData, coord: str) -> tuple[str, str | None]:
+    """Return `(description, unit)` for `coord`, accounting for active baseline normalization."""
+    try:
+        info = da.omb.get_coord(coord)
+        desc, unit = info.description, info.unit
+    except ValueError:
+        desc, unit = coord, None
+
+    base = _baseline_meta(da)
+    if base is not None and coord in _DATA_METRIC_NAMES:
+        mode = base["mode"]
+        bdesc = base["desc"]
+        if mode == "ratio":
+            return f"{desc} / baseline ({bdesc})", "×"
+        if mode == "pct":
+            return f"{desc} Δ vs {bdesc}", "%"
+        return f"{desc} − baseline ({bdesc})", unit
+    return desc, unit
+
+
+def _format_coord_label(da: XRData, coord: str) -> str:
+    """Format an axis label like `'Bandwidth [GB/s]'` from `OMBAccessor` metadata."""
+    desc, unit = _metric_display(da, coord)
+    return f"{desc} [{unit}]" if unit else desc
+
+
+def _annotate_baseline(plot_obj: Any, base: dict[str, Any] | None) -> None:
+    """Draw a subtle horizontal reference line at `1.0` (ratio) or `0.0` (pct/diff)."""
+    if base is None:
+        return
+    ref = float(base["ref"])
+    for ax in _get_plot_axes(plot_obj):
+        ax.axhline(ref, color="0.25", linestyle=":", linewidth=1.1, zorder=2)
+
+
+def _ordered_unique(
+    values: Sequence[Any], coord: str, caches: Sequence[CacheSpec] = ()
+) -> list[Any]:
+    """Return unique coordinate values in a natural display order."""
+    if coord == "cache_tier" and caches:
+        present = set(map(str, values))
+        return [lbl for lbl in _cache_tier_order(caches) if lbl in present]
+    arr = np.asarray(values)
+    uniq = list(np.unique(arr))
+    if coord.startswith(("place", "domain")):
+        return sorted_places([str(u) for u in uniq])
+    return uniq
 
 
 @dataclass
 class ExperimentContext:
     stack: ExperimentStack = field(default_factory=ExperimentStack)
-    progress: Any = None
-    cpuinfo: Any = None
-    debug: bool = False
-
-    def create_progressbar(self, *args, **kwargs):
-        """Creates a context progress bar for tracking details."""
-        self.progress = click.progressbar(*args, **kwargs)
+    caches: list[CacheSpec] = field(default_factory=list)
 
 
-# Define basic stuff
-CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
-
+CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
 pass_exps = click.make_pass_decorator(ExperimentContext, ensure=True)
 arg_experiment = click.argument(
     "experiment",
     type=click.Path(exists=True),
     nargs=1,
-    # Ensure the files gets processed upon call!
-    # TODO ensure it allows multiple=True
     callback=lambda ctx, param, value: merge_files([value]),
 )
-
-
-debug_option = click.option("--debug", is_flag=True, default=False)
 
 
 @dataclass
@@ -1069,23 +1045,26 @@ class PlotSave:
     file: str | None
 
     def __post_init__(self):
-        """Determine which figures we should save"""
-        if self.file is None:
+        if not self:
             return
-        if Path(self.file).suffix not in ".png .svg .pdf":
+        if Path(self.file).suffix.lower() not in _VALID_SAVE_SUFFIXES:
             self.file += ".png"
 
-    def save(self, fig, **kwargs):
-        """Save for all figures"""
-        if self.file is None:
+    def save(self, fig, **kwargs) -> None:
+        if not self:
             return
+        try:
+            out_path = Path(self.file.format(**kwargs))
+        except KeyError as exc:
+            raise click.UsageError(
+                f"Save path '{self.file}' references missing placeholder {exc}. "
+                "Use '{group}' only after a 'groupby' command."
+            ) from exc
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path)
 
-        file = self.file.format(**kwargs)
-        fig.savefig(file)
-
-
-def create_plot_save(ctx, param, value):
-    return PlotSave(value)
+    def __bool__(self) -> bool:
+        return self.file is not None
 
 
 plot_save = click.option(
@@ -1093,12 +1072,26 @@ plot_save = click.option(
     type=str,
     default=None,
     help=dedent(
-        """
-                           Store the images in a output file using 'plt.savefig`.
+        """\
+        Store the images in an output file using `fig.savefig`.
 
-                           Use {group} to input the currently grabbed group values in the filename."""
+        Use {group} to substitute the current group value(s) in the filename."""
     ),
-    callback=create_plot_save,
+    callback=lambda ctx, param, value: PlotSave(value),
+)
+
+plot_caches = click.option(
+    "--caches",
+    type=str,
+    multiple=True,
+    callback=_parse_caches_option,
+    help=dedent(
+        """\
+        Highlight cache sizes in plots, ordered by access level (L1, L2, L3, ...).
+
+        Accepts comma-, semicolon-, or space-separated sizes (e.g. '48KB,1.3MB,12MB')
+        or repeated flags. Bare numbers default to MB."""
+    ),
 )
 
 
@@ -1111,457 +1104,568 @@ def add_options(options):
     return _add_options
 
 
-def _echo(obj):
+def _echo(obj: Any) -> None:
     click.echo(obj)
 
 
-def _pprint(obj):
-    from rich.pretty import pprint
-
+def _pprint(obj: Any) -> None:
+    try:
+        from rich.pretty import pprint
+    except ImportError:
+        from pprint import pprint
     pprint(obj)
 
 
-# Define our command groups
 @click.group(chain=True, invoke_without_command=True, context_settings=CONTEXT_SETTINGS)
-@debug_option
 @arg_experiment
 @pass_exps
-def cli(exps: ExperimentContext, debug: bool, experiment):
-    """Initial formulation of the CLI used for the analyzation."""
+@click.option("--log", is_flag=True, help="Write INFO logs to stdout and analyze.log.")
+@plot_caches
+def cli(
+    exps: ExperimentContext,
+    experiment: xr.Dataset,
+    log: bool,
+    caches: list[CacheSpec],
+):
+    """CLI for analyzing and plotting omb benchmark results."""
+    if log:
+        handlers = [
+            logging.StreamHandler(stream=sys.stdout),
+            logging.FileHandler("analyze.log"),
+        ]
+        logging.basicConfig(handlers=handlers, level=logging.INFO, force=True)
+
+    exps.caches = caches
     exps.stack.push(experiment)
-    exps.debug = debug
-    if debug:
-        _pprint(experiment)
 
 
 @cli.command("push")
-@debug_option
 @arg_experiment
 @pass_exps
-def push_experiment(exps: ExperimentContext, debug: bool, experiment):
-    """Add a new experiment to the stack to analyze"""
-    debug = debug or exps.debug
+def push_experiment(exps: ExperimentContext, experiment: xr.Dataset):
+    """Add a new experiment to the stack to analyze."""
     exps.stack.push(experiment)
-    if debug:
-        _pprint("pushing experiment to stack:")
-        _pprint(experiment)
 
 
 @cli.command("pop")
-@debug_option
 @pass_exps
-def pop_experiment(exps: ExperimentContext, debug: bool):
-    """Removes the latest experiment from the stack"""
-    debug = debug or exps.debug
-    if debug:
-        _pprint("popping experiment from stack...")
+def pop_experiment(exps: ExperimentContext):
+    """Remove the latest experiment from the stack."""
     exps.stack.pop()
 
 
 @cli.command("merge")
-@debug_option
 @arg_experiment
 @pass_exps
-def merge_experiment(exps: ExperimentContext, debug: bool, experiment):
-    """Merge more experiments together"""
-    debug = debug or exps.debug
-
+def merge_experiment(exps: ExperimentContext, experiment: xr.Dataset):
+    """Merge another benchmark experiment into the current one."""
     old_experiment = exps.stack.pop()
-    experiment = xr.concat([old_experiment, experiment])
-    if debug:
-        _pprint("merge_experiment:")
-        _pprint(experiment)
-    exps.stack.push(experiment)
+    if isinstance(old_experiment, XRGroup):
+        raise click.UsageError("Cannot merge into a grouped experiment; pop first.")
+    exps.stack.push(_concat_experiments([old_experiment, experiment]))
 
 
-def _parse_selections(ds: XRData, selections: str, debug: bool = False) -> list:
-    """Parse a selection, same selection parses for drop/select"""
-    # Get latest experiment
+def _parse_selections(ds: XRData, selections: str) -> list[tuple[str, Any]]:
+    """Parse comma-separated `coord=value`, `coord=min:max`, or bare `name` selections."""
 
-    def conv(coord, value):
-        try:
-            # try and see if the value is a size
-            # To MB, parse_size defaults to kB
-            value = parse_size(value) / 1024
-        except pp.ParseException:
-            pass
-        try:
-            return coord.dtype.type(value)
-        except TypeError:
-            pass  # likely not a numpy dtype, so we assume it's a string
-        except ValueError:
+    def conv(
+        name_coord: str, coord: xr.DataArray, raw: str, allow_empty: bool = False
+    ) -> Any:
+        raw_stripped = raw.strip()
+        if allow_empty and raw_stripped == "":
             return None
-        return value
-
-    selects = []
-    for select in selections.split(","):
+        val: Any = raw_stripped
+        if name_coord == "size":
+            try:
+                # parse_size returns KB; `size` coordinate is stored in MB
+                val = parse_size(raw_stripped) / 1024.0
+            except pp.ParseException:
+                pass
         try:
-            name_coord, value = select.split("=", maxsplit=1)
-            if debug:
-                _pprint(f"parse_selection: {select} -> {name_coord} = {value}")
-            # extract coord
-            coord = ds.coords[name_coord]
-        except ValueError:
-            name_coord = select
-            if debug:
-                _pprint(f"parse_selection: {select} -> {name_coord}")
-            selects.append((name_coord, None))
+            return coord.dtype.type(val)
+        except TypeError:
+            # Non-numpy dtype (e.g. pandas Categorical / string)
+            return val
+        except ValueError as exc:
+            raise click.BadParameter(
+                f"Cannot parse '{raw}' for coordinate '{name_coord}' (dtype={coord.dtype})."
+            ) from exc
+
+    selects: list[tuple[str, Any]] = []
+    for item in selections.split(","):
+        if "=" not in item:
+            selects.append((item.strip(), None))
             continue
 
-        if ":" in value:
-            # We are doing a ranged selection
-            r_min, r_max = value.split(":")
-            r_min = conv(coord, r_min)
-            r_max = conv(coord, r_max)
-            sl = slice(r_min, r_max)
-            selects.append((name_coord, sl))
-            ds = ds.omb.sel(name_coord, sl)
-            if debug:
-                _pprint(f"select_experiment: {value} -> {sl!s}")
-
-        else:
-            value = conv(coord, value)
+        name_coord, value = item.split("=", maxsplit=1)
+        name_coord = name_coord.strip()
+        if name_coord not in ds.coords:
             selects.append((name_coord, value))
-            ds = ds.groupby(name_coord)[value]
-            if debug:
-                _pprint(f"select_experiment: {name_coord}={value!s}")
+            continue
+
+        coord = ds.coords[name_coord]
+        if ":" in value:
+            parts = value.split(":")
+            if len(parts) > 2:
+                raise click.BadParameter(
+                    f"Slice step is not supported in selection '{item}'."
+                )
+            r_min = conv(name_coord, coord, parts[0], allow_empty=True)
+            r_max = conv(name_coord, coord, parts[1], allow_empty=True)
+            selects.append((name_coord, slice(r_min, r_max)))
+        else:
+            selects.append((name_coord, conv(name_coord, coord, value)))
 
     return selects
 
 
 @cli.command("select")
-@debug_option
 @click.argument("selections", type=str)
 @pass_exps
-def select_experiment(exps: ExperimentContext, debug: bool, selections: str):
-    """Reduce the data-array by selecting a certain value from a coordinate."""
-    debug = debug or exps.debug
-
-    # Get latest experiment
+def select_experiment(exps: ExperimentContext, selections: str):
+    """Reduce the dataset by selecting values/ranges from coordinates or a variable."""
     ds = exps.stack.experiment
-    if debug:
-        _pprint(f"select_experiment: {selections}")
+    if isinstance(ds, XRGroup):
+        raise click.UsageError(
+            "Cannot run 'select' on a grouped experiment; pop first."
+        )
 
-    for coord, value in _parse_selections(ds, selections, debug):
+    for coord, value in _parse_selections(ds, selections):
         if value is None:
-            ds = ds[value]
-
-        elif isinstance(value, slice):
-            ds = ds.omb.sel(coord, value)
+            if coord not in ds:
+                raise click.BadParameter(f"Variable '{coord}' not found in dataset.")
+            ds = ds[coord]
         else:
-            ds = ds.groupby(coord)[value]
+            ds = ds.omb.sel(coord, value)
 
     exps.stack.push(ds)
 
 
 @cli.command("drop")
-@debug_option
 @click.argument("selections", type=str)
 @pass_exps
-def drop_experiment(exps: ExperimentContext, debug: bool, selections: str):
-    """Reduce the data-array by removing a certain value from a coordinate."""
-    debug = debug or exps.debug
-
-    # Get latest experiment
+def drop_experiment(exps: ExperimentContext, selections: str):
+    """Reduce the dataset by dropping coordinate values/ranges or whole coordinates."""
     ds = exps.stack.experiment
-    if debug:
-        _pprint(f"select_experiment: {selections}")
+    if isinstance(ds, XRGroup):
+        raise click.UsageError("Cannot run 'drop' on a grouped experiment; pop first.")
 
-    for coord, value in _parse_selections(ds, selections, debug):
+    for coord, value in _parse_selections(ds, selections):
         if value is None:
-            ds = ds.drop_vars(coord)
-
+            if coord in ds.coords or (
+                isinstance(ds, xr.Dataset) and coord in ds.data_vars
+            ):
+                ds = ds.drop_vars(coord)
+            else:
+                _log.info(f"coordinate {coord!r} does not exist, silently continuing.")
         else:
             ds = ds.omb.drop_sel(coord, value)
 
     exps.stack.push(ds)
 
 
-@cli.command("domains")
-@debug_option
-@click.argument("domains", type=str)
-@click.option("--debug", is_flag=True, default=False)
+@cli.command("baseline")
+@click.option(
+    "--file",
+    "baseline_file",
+    type=click.Path(exists=True),
+    default=None,
+    help=(
+        "Use an external benchmark file as the baseline (allowing TARGET to also "
+        "filter it, e.g. 'baseline --file ref.benchmark kernel=do')."
+    ),
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["ratio", "pct", "diff"]),
+    default="ratio",
+    show_choices=True,
+    help=(
+        "Normalization mode: 'ratio' (val / base), "
+        "'pct' (100 * (val - base) / base), or 'diff' (val - base)."
+    ),
+)
 @click.option(
     "--reduce",
     "reduce_func",
-    type=click.Choice(["max", "min", "avg", "mean", "average", "median"]),
-    default="max",
+    type=click.Choice(["auto", "max", "min", "mean", "median"]),
+    default="auto",
     show_choices=True,
+    help="Reduction used when multiple baseline rows share the same alignment keys.",
 )
+@click.option(
+    "--drop-baseline/--keep-baseline",
+    "drop_baseline",
+    default=False,
+    help="Exclude the baseline rows themselves from the output (in-dataset baseline only).",
+)
+@click.argument("target", type=str)
 @pass_exps
-def domains_experiment(
-    exps: ExperimentContext, debug: bool, domains: str, reduce_func: str
+def baseline_command(
+    exps: ExperimentContext,
+    target: str,
+    baseline_file: str | None,
+    mode: str,
+    reduce_func: str,
+    drop_baseline: bool,
 ):
-    """Combine several places into separate *domains*.
+    """Normalize metrics against a baseline slice or external benchmark file.
 
-    Domains can be specified in similar ways to OMP_PLACES
-    environment variable.
+    TARGET is either a selection (`coord=value`, e.g. `kernel=do`) or a path to
+    an external benchmark file. Put options before TARGET in chained commands.
 
     \b
-    - 0:2,2:4,4:8,8:12 will result in 4 domains.
-      [[0, 1], [2, 3], [4, 5, 6, 7], [8, 9, 10, 11]]
-    - {0:2}:2,{4:8}:4 is equivalent to the above
+    Examples:
+    - baseline kernel=do
+    - baseline --mode pct --drop-baseline first_touch=0
+    - baseline reference.benchmark
+    - baseline --file reference.benchmark --mode ratio kernel=do
     """
-    debug = debug or exps.debug
-    if debug:
-        _pprint(f"domains_experiment: {domains}")
-
-    # Get latest experiment
     ds = exps.stack.experiment
+    if isinstance(ds, XRGroup):
+        raise click.UsageError(
+            "Cannot run 'baseline' on a grouped experiment; pop first."
+        )
+
+    selections: str | None = target
+    if baseline_file is None and "=" not in target and Path(target).is_file():
+        baseline_file = target
+        selections = None
+
+    base_ds: XRData = OMBAccessor.read(baseline_file) if baseline_file else ds
+    pinned_coords: set[str] = set()
+    parsed_sels: list[tuple[str, Any]] = []
+
+    if selections is not None:
+        parsed_sels = _parse_selections(base_ds, selections)
+        for coord, value in parsed_sels:
+            if value is None:
+                raise click.BadParameter(
+                    f"Baseline selection '{coord}' must have the form 'coord=value'."
+                )
+            base_ds = base_ds.omb.sel(coord, value)
+            pinned_coords.add(coord)
+
+    if base_ds.sizes["benchmark"] == 0:
+        raise click.UsageError("Baseline selection matched 0 benchmark rows.")
+
+    work_ds = ds
+    if drop_baseline and baseline_file is None and parsed_sels:
+        match_all = np.ones(work_ds.sizes["benchmark"], dtype=bool)
+        for coord, value in parsed_sels:
+            if coord in work_ds.coords:
+                match_all &= work_ds.omb._selection_mask(coord, value)
+        keep_idx = np.logical_not(match_all).nonzero()[0]
+        work_ds = work_ds.isel(benchmark=keep_idx)
+
+    # Determine shared alignment coordinates (excluding pinned baseline coords)
+    pos_mismatch = bool(baseline_file) and (
+        set(work_ds.omb.position_names()) != set(base_ds.omb.position_names())
+    )
+    exclude = {"benchmark"} | pinned_coords
+    if pos_mismatch:
+        exclude |= (
+            set(work_ds.omb.position_names())
+            | set(base_ds.omb.position_names())
+            | {"nthreads"}
+        )
+
+    join_cols = [c for c in work_ds.coords if c in base_ds.coords and c not in exclude]
+    if not join_cols:
+        raise click.UsageError(
+            "No shared coordinates found to align dataset with baseline."
+        )
+
+    is_dataset = isinstance(work_ds, xr.Dataset)
+    data_vars = list(work_ds.data_vars) if is_dataset else [str(work_ds.name)]
+    base_vars = (
+        list(base_ds.data_vars)
+        if isinstance(base_ds, xr.Dataset)
+        else [str(base_ds.name)]
+    )
+    data_vars = [v for v in data_vars if v in base_vars]
+    if not data_vars:
+        raise click.UsageError("Dataset and baseline share no data variables.")
+
+    if reduce_func == "auto":
+        agg_map = {v: OMBAccessor.get_coord(v).reduction for v in data_vars}
+    else:
+        agg_map = {v: reduce_func for v in data_vars}
+
+    work_coords = [c for c in work_ds.coords if c != "benchmark"]
+    work_df = _dataset_to_frame_multi(work_ds, data_vars, work_coords)
+    base_df = _dataset_to_frame_multi(base_ds, data_vars, join_cols)
+
+    base_agg = (
+        base_df.groupby(join_cols, observed=True, sort=False)[data_vars]
+        .agg(agg_map)
+        .reset_index()
+    )
+
+    merged = work_df.merge(base_agg, on=join_cols, how="left", suffixes=("", "__base"))
+    unmatched = merged[f"{data_vars[0]}__base"].isna()
+    if unmatched.any():
+        _log.warning(
+            f"baseline: dropping {int(unmatched.sum())} rows with no matching baseline entry"
+        )
+        merged = merged.loc[~unmatched].copy()
+
+    if merged.empty:
+        raise click.UsageError(
+            "No rows matched between the dataset and baseline on alignment coordinates "
+            f"{join_cols}."
+        )
+
+    for v in data_vars:
+        num = merged[v].to_numpy(dtype=np.float64)
+        den = merged[f"{v}__base"].to_numpy(dtype=np.float64)
+        if mode == "ratio":
+            merged[v] = np.where(den != 0, num / den, np.nan)
+        elif mode == "pct":
+            merged[v] = np.where(den != 0, 100.0 * (num - den) / den, np.nan)
+        else:
+            merged[v] = num - den
+
+    merged = (
+        merged.drop(columns=[f"{v}__base" for v in data_vars])
+        .reset_index(drop=True)
+        .rename_axis("benchmark")
+    )
+
+    ds_out: XRData = merged.to_xarray().set_coords(work_coords)
+    # Restore string dtype on place/domain coords
+    for p in work_ds.omb.position_names():
+        if p in ds_out.coords:
+            ds_out = ds_out.assign_coords({p: ds_out.coords[p].astype(np.str_)})
+
+    desc_parts = []
+    if baseline_file:
+        desc_parts.append(Path(baseline_file).name)
+    if selections:
+        desc_parts.append(selections)
+    baseline_meta = {
+        "desc": " ".join(desc_parts),
+        "mode": mode,
+        "ref": 1.0 if mode == "ratio" else 0.0,
+    }
+
+    attrs = dict(work_ds.attrs)
+    attrs["baseline"] = baseline_meta
+    if not is_dataset:
+        ds_out = ds_out[data_vars[0]].assign_attrs(attrs)
+    else:
+        ds_out = ds_out.assign_attrs(attrs)
+        for v in data_vars:
+            ds_out[v].attrs["baseline"] = baseline_meta
+
+    _log.info(f"baseline: normalized ({mode}) against {baseline_meta['desc']}")
+    exps.stack.push(ds_out)
+
+
+@cli.command("domains")
+@click.argument("domains_spec", metavar="DOMAINS", type=str)
+@click.option(
+    "--reduce",
+    "reduce_func",
+    type=click.Choice(["auto", "max", "min", "avg", "mean", "average", "median"]),
+    default="auto",
+    show_choices=True,
+    help=(
+        "Reduction applied when multiple places map into the same domain "
+        "('auto' uses each metric's natural reduction: min for time_min, "
+        "mean for time_avg, max for bandwidth/gflops/time_max/time_std)."
+    ),
+)
+@pass_exps
+def domains_experiment(exps: ExperimentContext, domains_spec: str, reduce_func: str):
+    """Combine places into coarser domains using OMP_PLACES-style syntax.
+
+    \b
+    Examples:
+    - {0,1},{2,3},{4,5,6,7},{8,9,10,11}
+    - {0:2}:2:2,{4:4}:2:4   (start:length repeated num-places with stride)
+    - {0:4}:16:4            (16 domains of 4 places each)
+    """
+    ds = exps.stack.experiment
+    if isinstance(ds, XRGroup):
+        raise click.UsageError(
+            "Cannot run 'domains' on a grouped experiment; pop first."
+        )
+
     reduce_func = {"avg": "mean", "average": "mean"}.get(reduce_func, reduce_func)
 
-    # Define our parser
-    pint = pp.Word(pp.nums).add_parse_action(lambda toks: int(toks[0]))
-    COLON = pp.Suppress(":")
-    NOT_COLON = pp.NotAny(":")
-    LBRACE, RBRACE = pp.Literal.using_each("{}")
-    BRACES = pp.Or([LBRACE, RBRACE])
-    NOT_BRACES = pp.NotAny(BRACES)
+    max_res = ds.omb.npositions
+    place_domains = _parse_domain_spec(domains_spec, max_res=max_res)
+    _log.info(f"creating domains: {place_domains!s}")
 
-    def OrGroups(*exprs):
-        return pp.Or([pp.Group(expr) for expr in exprs])
+    # Map each place_<i> coordinate to domain_<i> without fixed-width string truncation
+    domain_sets = [set(map(int, d)) for d in place_domains]
+    places = ds.omb.place_names(force=True)
+    if not places:
+        raise click.UsageError("Current dataset has no 'place_*' coordinates to map.")
 
-    delim: str = ","
-    max_res = len(ds.attrs["places"])
-    cur_res = -1
-
-    def res_i(toks):
-        return int(toks[0])
-
-    def lr(start, stop, stride):
-        nonlocal cur_res
-        res = list(range(start, stop, stride))
-        if not res:
-            print(res)
-            raise ValueError(
-                "Unspecified domain stride, resulting in a domain of 0 places"
-            )
-        cur_res = max(max(res), cur_res)
-        return res
-
-    def res_iCiCi(toks):
-        start, stop, stride = toks
-        return lr(start, stop, stride)
-
-    def res_iCi(toks):
-        start, stop = toks
-        return lr(start, stop, 1)
-
-    def res_CiCi(toks):
-        nonlocal cur_res
-        stop, stride = toks
-        return lr(cur_res + 1, stop, stride)
-
-    def res_Ci(toks):
-        nonlocal cur_res
-        return lr(cur_res + 1, cur_res + 1 + toks[0], 1)
-
-    def res_CCi(toks):
-        nonlocal cur_res, max_res
-        return lr(cur_res + 1, max_res, toks[0])
-
-    res = pint("res")
-    res_interval = OrGroups(
-        (res + COLON + pint("num-places") + COLON + pint("stride")).add_parse_action(
-            res_iCiCi
-        )  # MatchFirst
-        | (res + COLON + pint("num-places")).add_parse_action(res_iCi)
-        | res,
-        # The following are specific to our usage (automatic handling
-        # of start resource)
-        (COLON + pint("num-places") + COLON + pint("stride")).add_parse_action(
-            res_CiCi
-        )  # MatchFirst
-        | (COLON + pint("num-places")).add_parse_action(res_Ci),
-        (COLON + COLON + pint("stride")).add_parse_action(res_CCi),
-    )("res-interval")
-    res_list = pp.DelimitedList(res_interval, delim=delim + NOT_BRACES)
-
-    place = pp.nested_expr(LBRACE, RBRACE, content=res_list)("place")
-    p_interval = (
-        OrGroups(
-            place + pp.Group(COLON + COLON + pint("stride")),
-            place
-            + pp.Group(
-                COLON + pint("num-places") + COLON + pint("stride")
-            )  # MatchFirst
-            | place + pp.Group(COLON + pint("num-places")),
+    add_coords: dict[str, xr.DataArray] = {}
+    for place in places:
+        _log.info(f"creating domains: processing {place=}")
+        place_id = place.split("_")[1]
+        vals = ds.coords[place].values.astype(str)
+        mapping: dict[str, str] = {}
+        for uniq_val in np.unique(vals):
+            place_ints = set(_extract_ints(uniq_val))
+            matched = [
+                str(i) for i, dset in enumerate(domain_sets) if place_ints & dset
+            ]
+            mapping[uniq_val] = " ".join(matched)
+        mapped = np.array([mapping[v] for v in vals], dtype=np.str_)
+        if np.any(mapped == ""):
+            _log.warning(f"some entries in {place} did not match any specified domain")
+        add_coords[f"domain_{place_id}"] = xr.DataArray(
+            data=mapped,
+            dims=ds.coords[place].dims,
+            coords=ds.coords[place].coords,
         )
-        | place
-    )("p-interval")
 
-    grammar = pp.DelimitedList(p_interval | res_interval)
+    ds = ds.assign_coords(**add_coords)
+    domain_cols = ds.omb.domain_names(force=True)
+    non_domain_coords = [
+        c
+        for c in ds.coords
+        if c not in places and c not in domain_cols and c != "benchmark"
+    ]
+    group_cols = non_domain_coords + domain_cols
 
-    place_domains = []
+    # Drop old places and reduce via sparse pandas groupby (avoids xarray Cartesian blowup)
+    attrs = dict(ds.attrs)
+    ds_dropped = ds.drop_vars(places)
+    data_vars = (
+        list(ds_dropped.data_vars)
+        if isinstance(ds_dropped, xr.Dataset)
+        else [ds_dropped.name]
+    )
 
-    def extract_domain(result):
-        if debug:
-            _pprint(f"extract_domain: {result}")
-        return np.array(reduce(lambda a, b: a + list(b), result, []), dtype=np.int32)
-
-    for result in grammar.parse_string(domains, parse_all=True):
-        if debug:
-            _pprint(f"domains_grammer: {result}")
-        if isinstance(result[0], pp.ParseResults):
-            if not isinstance(result[0][0], pp.ParseResults):
-                # a direct subset
-                place_domains.append(extract_domain(result))
-            else:
-                # nested, so {..}:?
-                assert len(result) == 2
-                # a simple domain
-                domain = extract_domain(result[0])
-
-                cur_res = max(cur_res, domain.max())
-                stride = len(domain)
-                strides = result[1]
-                cur_range = max_res - cur_res
-                if "stride" in strides:
-                    num_places = cur_range // strides["stride"]
-                    stride = strides["stride"]
-                if "num-places" in strides:
-                    num_places = strides["num-places"]
-
-                for dist in range(num_places):
-                    place_domains.append(domain + dist * stride)
-                    max_res = max(max_res, place_domains[-1].max())
-            max_res = max(max_res, max(place_domains[-1]))
-        else:
-            place_domains.append(list(result))
-
-    if debug:
-        _pprint(f"domains_result: {place_domains}")
-
-    def add_domain(ds, domains):
-        """Add domains as new coords."""
-        add_coords = {}
-        if debug:
-            _pprint(f"domains add_domain: {domains}")
-        max_domain = len(str(max(map(max, domains))))
-        domains = [np.asarray(domain).astype(np.str_) for domain in domains]
-        max_domain_str = f"<U{max_domain+1}"
-
-        for place in ds.omb.place_names(force=True):
-            if debug:
-                _pprint(f"domains_place: {place}")
-            place_id = place.split("_")[1]
-            # For places where there are multiple locations (e.g. 0,1)
-            place_coord = ds.coords[place].astype(np.str_).str.split("split", ",")
-            # Copy it so we can re-create a new domain specification.
-            domain_coord = ds.coords[place].copy().astype(max_domain_str)
-            domain_coord.name = f"domain_{place_id}"
-            # clean the actual place, we'll fill it later.
-            domain_coord[:] = ""
-
-            for i, domain in enumerate(domains):
-                # check along the split and reduce along split dimension
-                idx = place_coord.isin(domain).any(dim="split")
-                if not idx.any():
-                    continue
-                domain_coord[idx] = domain_coord[idx].str.cat(" ", str(i))
-            add_coords[domain_coord.name] = domain_coord.str.lstrip()
-
-        return ds.assign_coords(add_coords)
-
-    if isinstance(ds, XRGroup):
-        # we will create a new group
-        raise NotImplementedError
+    if reduce_func == "auto":
+        agg_map = {var: OMBAccessor.get_coord(str(var)).reduction for var in data_vars}
     else:
-        if debug:
-            _pprint(ds)
-        ds = add_domain(ds, place_domains)
-        places = ds.omb.place_names()
-        domains = ds.omb.domain_names()
-        if debug:
-            _pprint(np.unique(places))
-            _pprint(np.unique(domains))
+        agg_map = {var: reduce_func for var in data_vars}
 
-        # get the rest of the coords which we will
-        # group over
-        coords = list(filter(lambda c: c not in places, ds.coords))
-        del coords[coords.index("benchmark")]
-        if debug:
-            _pprint("reduce on grouped: " + str(coords))
-        ds = ds.drop_vars(places).groupby(coords)
-        ds = (
-            getattr(ds, reduce_func)()
-            .to_dataframe()
-            .reset_index()
-            .rename_axis("benchmark")
-            .to_xarray()
-            .set_coords(coords)
-        )
+    df = ds_dropped.to_dataframe().reset_index(drop=True)
+    # Filter out rows whose places didn't match any domain
+    unmapped = (df[domain_cols] == "").any(axis=1)
+    if unmapped.any():
+        _log.warning(f"dropping {int(unmapped.sum())} rows not belonging to any domain")
+        df = df.loc[~unmapped]
 
-    # Finally, we need to remove all na along the variables
-    exps.stack.push(ds.dropna("benchmark", how="all"))
+    df_reduced = (
+        df.groupby(group_cols, observed=True, sort=False)
+        .agg(agg_map)
+        .reset_index()
+        .rename_axis("benchmark")
+    )
+
+    for dcol in domain_cols:
+        df_reduced[dcol] = df_reduced[dcol].astype(str)
+
+    ds_out = df_reduced.to_xarray().set_coords(group_cols)
+    if not isinstance(ds_dropped, xr.Dataset):
+        ds_out = ds_out[data_vars[0]]
+
+    # Convert string/object domain coords back to uniform numpy unicode arrays
+    for dcol in domain_cols:
+        ds_out = ds_out.assign_coords({dcol: ds_out.coords[dcol].astype(np.str_)})
+
+    attrs["places"] = get_places(ds_out)
+    attrs["threads"] = len(domain_cols)
+    ds_out = ds_out.assign_attrs(attrs)
+
+    _log.info("done creating domains")
+    exps.stack.push(ds_out)
 
 
 @cli.command("groupby")
-@debug_option
 @click.argument("groupby", type=str)
 @pass_exps
-def groupby_experiment(exps: ExperimentContext, debug: bool, groupby: str):
-    """Create a groupby object that will be used for subsequent details."""
-    debug = debug or exps.debug
-
-    groupby = groupby.split(",")
-    if debug:
-        _pprint(f"groupby_experiment: {groupby!s}")
-
-    # Get latest experiment and group it
+def groupby_experiment(exps: ExperimentContext, groupby: str):
+    """Group the current experiment by one or more comma-separated coordinates."""
+    cols = [c.strip() for c in groupby.split(",") if c.strip()]
     ds = exps.stack.experiment
-    ds = ds.groupby(groupby)
-
-    exps.stack.push(ds)
+    if isinstance(ds, XRGroup):
+        raise click.UsageError(
+            "Cannot nest 'groupby' calls; pop the previous group first."
+        )
+    exps.stack.push(ds.groupby(cols))
 
 
 @cli.command()
 @pass_exps
 def symmetrize(exps: ExperimentContext):
-    """Symmetrizes placement data"""
-    ds: xr.Dataset = exps.stack.experiment.omb.fill_symmetric()
-    exps.stack.push(ds)
+    """Fill missing placement permutations assuming symmetry."""
+    ds = exps.stack.experiment
+    if isinstance(ds, XRGroup):
+        raise click.UsageError(
+            "Cannot run 'symmetrize' on a grouped experiment; pop first."
+        )
+    exps.stack.push(ds.omb.fill_symmetric())
+
+
+def _get_figure(plot_obj: Any):
+    """Extract the matplotlib Figure from a FacetGrid, Axes, Artist, or Line2D list."""
+    if plot_obj is None or isinstance(plot_obj, str):
+        return None
+    if hasattr(plot_obj, "fig"):
+        return plot_obj.fig
+    if hasattr(plot_obj, "figure") and plot_obj.figure is not None:
+        return plot_obj.figure
+    if hasattr(plot_obj, "axes") and hasattr(plot_obj.axes, "figure"):
+        return plot_obj.axes.figure
+    if isinstance(plot_obj, (list, tuple)) and plot_obj:
+        return _get_figure(plot_obj[0])
+    return None
 
 
 @cli.result_callback()
-def call_show_if_applicable(plots, *arguments, **kwargs):
-    """Forcefully call .show in case any plotting utilities has been called.
+def finalize_plots(results, *args, **kwargs):
+    """Show or close any figures collected across chained subcommands."""
+    flat: list[Any] = []
+    for item in results:
+        if item is None:
+            continue
+        if isinstance(item, list):
+            flat.extend(item)
+        else:
+            flat.append(item)
 
-    This will check if the plots have return values and whether they are plots.
-    If the command `show` hasn't been called, it will call it..
-    """
-    show = False
-    if not all([p is None for p in plots]):
-        show = True
+    figs = [fig for item in flat if (fig := _get_figure(item)) is not None]
+    explicit_show = "plt.show()" in flat
+    explicit_noshow = "plt.noshow()" in flat
 
-    if "plt.show()" in plots:
-        show = False
-    if show:
+    should_show = (bool(figs) and not explicit_noshow) or (explicit_show and bool(figs))
+    if should_show:
         plt.show()
+    else:
+        for fig in figs:
+            plt.close(fig)
+    return flat
 
 
 @cli.command()
 def show():
-    """Shows the plots that has been collected so far.
-
-    This will automatically be called if plots have been produced but not
-    shown.
-    """
-    plt.show()
+    """Show plots collected so far (called automatically unless `--save` is used)."""
     return "plt.show()"
 
 
-def info(exps: ExperimentContext, coord, variable):
-    """Shows information for the current experiment (after any grouping etc.)"""
-    ds: XRData | XRGroup = exps.stack.experiment
+def _show_info(
+    exps: ExperimentContext, coord: Sequence[str], variable: Sequence[str]
+) -> None:
+    ds = exps.stack.experiment
 
     if isinstance(ds, XRGroup):
+        grouper_names = [g.group.name for g in ds.groupers]
         for value, grp in ds:
-            _pprint(f"groupers = {[g.group.name for g in ds.groupers]}")
+            _pprint(f"groupers = {grouper_names}, value = {value}")
             exps.stack.push(grp)
-            info(exps, coord, variable)
+            _show_info(exps, coord, variable)
             exps.stack.pop()
-            _pprint("\n")
+            _echo("")
         return
 
     if not coord and not variable:
@@ -1570,165 +1674,364 @@ def info(exps: ExperimentContext, coord, variable):
         return
 
     for c in coord:
-        C = ds.coords[c]
-        _echo(f"Coord: {c} shape={C.shape}")
-        _pprint(C)
+        c_arr = ds.coords[c]
+        _echo(f"Coord: {c} shape={c_arr.shape}")
+        _pprint(c_arr)
 
     for v in variable:
-        V = ds.variables[v]
-        _echo(f"Variable: {v} shape={V.shape}")
-        _echo(V)
+        v_arr = ds.variables[v]
+        _echo(f"Variable: {v} shape={v_arr.shape}")
+        _echo(v_arr)
 
 
 @cli.command("info")
 @click.option("-c", "--coord", type=str, multiple=True)
 @click.option("-v", "--variable", type=str, multiple=True)
 @pass_exps
-def info_command(exps: ExperimentContext, coord: str, variable: str):
-    """Shows information for the current experiment (after any grouping etc.)"""
-    info(exps, coord, variable)
+def info_command(
+    exps: ExperimentContext, coord: tuple[str, ...], variable: tuple[str, ...]
+):
+    """Display summary information for the current experiment (respecting groupby)."""
+    _show_info(exps, coord, variable)
 
 
-def save_fig(fig, filename):
-    """Save `plot` as the filename `filename`"""
-    if Path(filename).suffix not in ".png .svg .pdf":
-        filename = filename + ".png"
-    fig.savefig(filename)
+def _resolve_coord_option(
+    value: str | None, candidates: Sequence[str], ds: XRData | XRGroup, opt_name: str
+) -> str:
+    """Resolve an explicit coordinate name or fall back to the first matching candidate."""
+    sample = _sample_dataset(ds)
+    if value is not None:
+        if value not in sample.coords:
+            raise click.BadParameter(
+                f"Coordinate '{value}' for {opt_name} not found. "
+                f"Available: {list(sample.coords)}"
+            )
+        return value
+    for candidate in candidates:
+        if candidate in sample.coords:
+            return candidate
+    raise click.UsageError(
+        f"Could not find a suitable coordinate for {opt_name} among {list(candidates)}."
+    )
 
 
-@dataclass
-class OptionDataArrayHasCoords:
-    options: list[str] = field(default_factory=list)
-
-    def get_default(self, ds: XRData | XRGroup) -> str:
-        """Determine which of the options are the required ones"""
-        if isinstance(ds, XRData):
-            for option in self.options:
-                if option in ds.coords:
-                    return option
-        else:
-            idx = next(iter(ds.groups.keys()))
-            ds = ds[idx]
-            return self.get_default(ds)
-        raise ValueError("Could not find a suitable key")
-
-
-def common_plot_options(*options, **arguments):
+def common_plot_options(*options: str, **arguments: Any):
     opts = []
-    append = opts.append
 
-    def parse_name(arg):
+    def parse_name(arg: str) -> list[str]:
         if arg.startswith("__"):
             arg = arg.replace("_", "-")
-            if len(arg) == 3:  # single letter option
-                return arg[1:], arg
+            if len(arg) == 3:  # single-letter option, e.g. __x -> -x, --x
+                return [arg[1:], arg]
         return [arg]
 
     for argument, default in arguments.items():
-
         if argument.startswith("__"):
-            args = parse_name(argument)
-            append(click.option(*args, type=str, default=default))
+            opts.append(click.option(*parse_name(argument), type=str, default=default))
         else:
-            append(click.argument(argument, type=str, default=default))
+            opts.append(click.argument(argument, type=str, default=default))
 
     for option in options:
-        append(click.option(option, type=str, default=None))
+        opts.append(click.option(option, type=str, default=None))
 
     return add_options(opts)
 
 
-def _get_coord_scale(da, coord, scale) -> str:
-    """Retrieve the scale of a certain coordinate through the omb.DATA field."""
-    try:
-        info = da.omb.get_coord(coord)
-        return scale or info.scale
-    except:
+def _get_coord_scale(da: XRData, coord: str, scale: str | None) -> str | None:
+    """Retrieve the preferred axis scale for `coord` unless explicitly overridden."""
+    if scale is not None:
         return scale
-
-
-def _get_coord_wrap(da, coord) -> int:
-    """Calculate the optimal # of cols for splitting a faceted grid."""
-    coord = da.coords[coord]
-
-    n = len(coord)
-    if n == 0:
-        # nothing to plot...
+    if _baseline_meta(da) is not None and coord in _DATA_METRIC_NAMES:
+        return "linear"
+    try:
+        return da.omb.get_coord(coord).scale
+    except ValueError:
         return None
 
-    n = max(1, int(n**0.5 + 0.51))
-    return n
+
+def _get_coord_wrap(da: XRData, coord: str) -> int | None:
+    """Calculate the number of facet columns for wrapping a 1D facet grid."""
+    n = len(da.coords[coord])
+    if n == 0:
+        return None
+    return max(1, int(n**0.5 + 0.51))
 
 
-def _prepare_data(ds, data, all_axis_coords):
-    """Prepare data consistently across different plotting functionality."""
-    # Extract y
-    if isinstance(ds, xr.Dataset):
-        da = ds[data]
-    else:
-        # it should already be a DataArray
-        da = ds
+def _resolve_position_count(
+    ds: XRData | XRGroup, *vars_: str | None
+) -> tuple[bool, list[str | None]]:
+    """Map any option containing 'count' to `<position_name>_count`."""
+    position_count = f"{_sample_dataset(ds).omb.position_name}_count"
+    has_count = False
+    resolved: list[str | None] = []
+    for var in vars_:
+        if var is not None and "count" in var:
+            has_count = True
+            resolved.append(position_count)
+        else:
+            resolved.append(var)
+    return has_count, resolved
 
-    # Remove single coords so the plotting won't get confused
-    lone_coords = da.omb.coords_alone()
-    # Do not remove coords that we wish to plot.
-    lone_coords = seq_remove(lone_coords, all_axis_coords)
 
-    # When squeezing the coordinates, we are moving them to the attributes.
+def _prepare_data(ds: XRData, data: str, all_axis_coords: list[str]) -> xr.DataArray:
+    """Extract `data`, squeeze constant coords, reduce along axis coords, and sort places."""
+    da = ds[data] if isinstance(ds, xr.Dataset) else ds
+    if "baseline" in ds.attrs and "baseline" not in da.attrs:
+        da = da.assign_attrs(baseline=ds.attrs["baseline"])
+
+    # Move constant coordinates to attrs so plotting doesn't treat them as extra dims
+    lone_coords = seq_remove(da.omb.coords_alone(), all_axis_coords)
     da = squeeze_coords(da, lone_coords)
 
-    # Group them together
-    try:
-        da = da.to_dataframe().set_index(all_axis_coords).to_xarray()[data]
-    except ValueError as ve:
-        if "non-unique MultiIndex into xarray" in str(ve):
-            da = da.to_dataframe().set_index(all_axis_coords)
-            cols = da.columns.to_numpy()
-            cols = cols[cols != data]
-            if len(cols) > 0:
-                ve = None
-            raise ValueError(
-                dedent(
-                    f"""\
-                    The dataset contains columns that should be grouped/selected.
+    # Warn if non-position coordinates with >1 unique values will be implicitly reduced
+    position_set = set(da.omb.position_names())
+    extra_varying = [
+        c
+        for c in da.coords
+        if c != "benchmark"
+        and c not in all_axis_coords
+        and c not in position_set
+        and np.unique(da.coords[c].data).size > 1
+    ]
+    if extra_varying:
+        _log.warning(f"reducing over ungrouped varying coordinates: {extra_varying}")
 
-                    Please look at data in the columns: {" ".join(cols)}."""
-                )
-            ) from ve
+    da = da.omb.reduce_count(all_axis_coords)
+    da = sorted_places(da)
 
-    # Sort the place names (just to ensure its aligned)
-    da: XRData = sorted_places(da)
-
-    # xarray/matplotlib can't plot category elements (has to be converted to str)
-    conv = {}
-    for place in da.omb.position_names():
-        if place in da.coords:
-            conv[place] = da.coords[place].astype(np.str_)
-    da = da.assign_coords(conv)
+    # xarray/matplotlib cannot plot pandas Categorical coords directly
+    conv = {
+        place: da.coords[place].astype(np.str_)
+        for place in da.omb.position_names()
+        if place in da.coords
+    }
+    if conv:
+        da = da.assign_coords(conv)
     return da
 
 
-def imshow(da, x, y, data, col, row, xscale, yscale):
-    """Actual imshow-plot function"""
-    defaults = dict(
-        x=x,
-        y=y,
-        col=col,
-        cmap="cividis",
-        xscale=_get_coord_scale(da, x, xscale),
-        yscale=_get_coord_scale(da, y, yscale),
-    )
-    if row is None and col is None:
-        pass
-    elif row is None:
-        defaults["col_wrap"] = _get_coord_wrap(da, col)
+def _get_plot_axes(plot_obj: Any) -> list[Any]:
+    """Return visible data Axes from a FacetGrid, Axes, Artist, or Line2D list."""
+    if plot_obj is None or isinstance(plot_obj, str):
+        return []
+    if hasattr(plot_obj, "axs"):
+        return [
+            ax
+            for ax in np.asarray(plot_obj.axs).flat
+            if ax is not None and ax.get_visible()
+        ]
+    if hasattr(plot_obj, "axes") and isinstance(plot_obj.axes, np.ndarray):
+        return [ax for ax in plot_obj.axes.flat if ax is not None and ax.get_visible()]
+    if hasattr(plot_obj, "get_xlim"):
+        return [plot_obj] if plot_obj.get_visible() else []
+    if hasattr(plot_obj, "axes") and hasattr(plot_obj.axes, "get_xlim"):
+        return [plot_obj.axes] if plot_obj.axes.get_visible() else []
+    if isinstance(plot_obj, (list, tuple)) and plot_obj:
+        return _get_plot_axes(plot_obj[0])
+    return []
+
+
+def _annotate_caches(
+    plot_obj: Any,
+    caches: Sequence[CacheSpec],
+    *,
+    x: str | None = None,
+    y: str | None = None,
+    col: str | None = None,
+    row: str | None = None,
+) -> None:
+    """Add visual cache-size indicators to a plot where `size` is plotted or faceted."""
+    if not caches:
+        return
+
+    line_style = {
+        "color": "0.35",
+        "linestyle": "--",
+        "linewidth": 0.9,
+        "alpha": 0.75,
+        "zorder": 1,
+    }
+    label_bbox = {
+        "boxstyle": "round,pad=0.15",
+        "facecolor": "white",
+        "edgecolor": "none",
+        "alpha": 0.7,
+    }
+
+    if x == "size" or y == "size":
+        for ax in _get_plot_axes(plot_obj):
+            # Use higher-contrast white dashed lines over dark pcolormesh/QuadMesh surfaces
+            has_mesh = any(type(c).__name__ == "QuadMesh" for c in ax.collections)
+            ax_line_style = (
+                {**line_style, "color": "white", "alpha": 0.85, "zorder": 3}
+                if has_mesh
+                else line_style
+            )
+            if x == "size":
+                lo, hi = ax.get_xlim()
+                xmin, xmax = min(lo, hi), max(lo, hi)
+                # Place labels at bottom when an in-axes legend may occupy the top corner
+                at_bottom = ax.get_legend() is not None
+                y_frac = 0.0 if at_bottom else 1.0
+                y_offset = 3 if at_bottom else -3
+                va = "bottom" if at_bottom else "top"
+                for cache in caches:
+                    if xmin <= cache.size_mb <= xmax:
+                        ax.axvline(cache.size_mb, **ax_line_style)
+                        ax.annotate(
+                            cache.annotation,
+                            xy=(cache.size_mb, y_frac),
+                            xycoords=("data", "axes fraction"),
+                            xytext=(-3, y_offset),
+                            textcoords="offset points",
+                            ha="right",
+                            va=va,
+                            fontsize="x-small",
+                            color="0.25",
+                            clip_on=True,
+                            zorder=4,
+                            bbox=label_bbox,
+                        )
+                ax.set_xlim(lo, hi)
+
+            if y == "size":
+                lo, hi = ax.get_ylim()
+                ymin, ymax = min(lo, hi), max(lo, hi)
+                for cache in caches:
+                    if ymin <= cache.size_mb <= ymax:
+                        ax.axhline(cache.size_mb, **ax_line_style)
+                        ax.annotate(
+                            f"{cache.label} ({cache.raw})",
+                            xy=(1.0, cache.size_mb),
+                            xycoords=("axes fraction", "data"),
+                            xytext=(-3, -3),
+                            textcoords="offset points",
+                            ha="right",
+                            va="top",
+                            fontsize="x-small",
+                            color="0.25",
+                            clip_on=True,
+                            bbox=label_bbox,
+                        )
+                ax.set_ylim(lo, hi)
+
+    if col == "size" or row == "size":
+        if hasattr(plot_obj, "name_dicts") and hasattr(plot_obj, "axs"):
+            for ax, nd in zip(
+                np.asarray(plot_obj.axs).flat,
+                np.asarray(plot_obj.name_dicts).flat,
+            ):
+                if nd is None or "size" not in nd or not ax.get_visible():
+                    continue
+                tag = _cache_level_tag(float(nd["size"]), caches)
+                title = ax.get_title()
+                ax.set_title(f"{title} [{tag}]" if title else f"[{tag}]")
+        elif hasattr(plot_obj, "axes_dict"):
+            for key, ax in plot_obj.axes_dict.items():
+                if not ax.get_visible():
+                    continue
+                if isinstance(key, tuple):
+                    size_val = key[0] if row == "size" else key[1]
+                else:
+                    size_val = key
+                tag = _cache_level_tag(float(size_val), caches)
+                title = ax.get_title()
+                ax.set_title(f"{title} [{tag}]" if title else f"[{tag}]")
+
+
+def _iter_and_plot(
+    ds: XRData | XRGroup,
+    plot_fn: Callable[[XRData], Any],
+    save: PlotSave,
+    col: str | None = None,
+    row: str | None = None,
+    caches: Sequence[CacheSpec] = (),
+) -> list[Any]:
+    """Run `plot_fn` over `ds` (or each group of `XRGroup`), setting titles and saving."""
+    plots: list[Any] = []
+
+    if isinstance(ds, XRGroup):
+        if save and "{group}" not in (save.file or ""):
+            _log.warning(
+                f"saving grouped plots to '{save.file}' without '{{group}}' "
+                "placeholder; later groups will overwrite earlier files"
+            )
+
+        coords = _get_grouper_coords(ds.groupers)
+        remove_idxs = sorted(_coord_indices(coords, [col, row]))
+        for rem_idx in reversed(remove_idxs):
+            del coords[rem_idx]
+        description_str = _coords_to_description(coords)
+        size_idx = _coord_index(coords, "size")
+        add_suptitle = len(description_str) > 0
+
+        for value, grp in ds:
+            p = plot_fn(grp)
+            fig = _get_figure(p)
+            if add_suptitle and fig is not None:
+                title_vals = _remove_indices(value, remove_idxs)
+                if caches and size_idx >= 0:
+                    vals_list = (
+                        list(title_vals)
+                        if isinstance(title_vals, (list, tuple))
+                        else [title_vals]
+                    )
+                    tag = _cache_level_tag(float(vals_list[size_idx]), caches)
+                    vals_list[size_idx] = f"{vals_list[size_idx]} [{tag}]"
+                    title_vals = vals_list
+                title_val = _values_to_title(title_vals)
+                fig.suptitle(f"{description_str} = {title_val}")
+            if save:
+                if fig is not None:
+                    save.save(fig, group=_values_to_title(value, delim="_"))
+                    plt.close(fig)
+            else:
+                plots.append(p)
     else:
+        p = plot_fn(ds)
+        fig = _get_figure(p)
+        if save:
+            if fig is not None:
+                save.save(fig)
+                plt.close(fig)
+        else:
+            plots.append(p)
+
+    if save:
+        plots.append("plt.noshow()")
+    return plots
+
+
+def _imshow_plot(
+    da: xr.DataArray,
+    x: str,
+    y: str,
+    data: str,
+    col: str | None,
+    row: str | None,
+    xscale: str | None,
+    yscale: str | None,
+):
+    """Render an xarray imshow plot (faceted or single axes)."""
+    base = _baseline_meta(da)
+    defaults: dict[str, Any] = {
+        "x": x,
+        "y": y,
+        "cmap": "RdBu_r" if base is not None else "tab20b",
+        "xscale": _get_coord_scale(da, x, xscale),
+        "yscale": _get_coord_scale(da, y, yscale),
+    }
+    if base is not None:
+        defaults["center"] = float(base["ref"])
+    if col is not None:
+        defaults["col"] = col
+    if row is not None:
         defaults["row"] = row
+    elif col is not None:
+        defaults["col_wrap"] = _get_coord_wrap(da, col)
 
-    data_info = da.omb.get_coord(data)
-    da.attrs["standard_name"] = data_info.description
-    da.attrs["units"] = data_info.unit
-
+    desc, unit = _metric_display(da, data)
+    da = da.assign_attrs(standard_name=desc, units=unit)
     return da.plot.imshow(**defaults)
 
 
@@ -1738,197 +2041,177 @@ def imshow(da, x, y, data, col, row, xscale, yscale):
     "--col",
     "--xscale",
     "--yscale",
-    __x="not-found",
-    __y="not-found",
+    __x=None,
+    __y=None,
     __data="bandwidth_gbs",
 )
+@click.option(
+    "--per-size",
+    "--individual",
+    "per_size",
+    is_flag=True,
+    default=False,
+    help=(
+        "Plot an individual heatmap for each sampled memory size instead of "
+        "aggregating into cache tiers when --caches is provided."
+    ),
+)
+@click.option(
+    "--tier-reduce",
+    type=click.Choice(["median", "mean", "max", "min"]),
+    default="median",
+    show_choices=True,
+    help="Reduction used across sizes within each cache tier (default: median).",
+)
 @plot_save
+@plot_caches
 @pass_exps
-def imshow_command(exps, x, y, data, xscale, yscale, row, col, save):
-    """Create a faceted imshow
+def imshow_command(
+    exps, x, y, data, xscale, yscale, row, col, per_size, tier_reduce, save, caches
+):
+    """Create a (faceted) imshow heatmap, respecting `groupby`.
 
-    Advanced plotting functionality for plotting row/col data.
-    It respects the `groupby` command and will create a plot *per group*.
+    When `--caches` is set, sizes are aggregated into cache-tier panels
+    (`L1`, `L2`, ..., `>Ln`) by default. Pass `--per-size` to plot an
+    individual heatmap for every sampled size.
     """
+    ds = exps.stack.experiment
+    sample = _sample_dataset(ds)
+    active_caches = caches or exps.caches
 
-    # get latest experiment in stack
-    ds: XRData | XRGroup = exps.stack.experiment
+    x = _resolve_coord_option(x, ["place_0", "domain_0"], ds, "--x")
+    y = _resolve_coord_option(y, ["place_1", "domain_1"], ds, "--y")
 
-    x = OptionDataArrayHasCoords([x, "place_0", "domain_0"])
-    x = x.get_default(ds)
-    y = OptionDataArrayHasCoords([y, "place_1", "domain_1"])
-    y = y.get_default(ds)
-
-    # Gather all coords that are requested.
-    all_axis_coords = [x, y, row, col]
-    all_axis_coords = list(filter(lambda coord: coord, all_axis_coords))
-    if exps.debug:
-        _pprint(f"all_axis_coords {all_axis_coords!s}")
-
-    def _plot(ds):
-        da = _prepare_data(ds, data, all_axis_coords)
-        if exps.debug:
-            _pprint(da)
-        ax = imshow(da, x, y, data, col, row, xscale, yscale)
-        return ax
-
-    plots = []
-    if isinstance(ds, XRGroup):
-
-        # Figure out if there are indices we should remove
-        # E.g. when one uses col/row then we shouldn't put
-        # this information in the description
-        coords = _get_grouper_coords(ds.groupers)
-        # Retrieve the indices that are in col/row
-        remove_idxs = _coord_indices(coords, [col, row])
-        remove_idxs.sort()
-        for rem_idx in reversed(remove_idxs):
-            del coords[rem_idx]
-        description_str = _coords_to_description(coords)
-        # In case we don't need it, simply don't add a super title
-        add_suptitle = len(description_str) > 0
-
-        for value, grp in ds:
-            p = _plot(grp)
-            if add_suptitle:
-                value = _remove_indices(value, remove_idxs)
-                value_str = _values_to_title(value)
-                p.fig.suptitle(f"{description_str} = {value_str}")
-            save.save(p.fig, group=value)
-            plots.append(p)
-
-    else:
-        p = _plot(ds)
-        save.save(p.fig)
-        plots.append(p)
-
-    return plots
-
-
-def line(da, x, y, col, row, xscale, yscale, hue):
-    """Actual line-plot function"""
-
-    defaults = dict(
-        x=x,
-        col=col,
-        xscale=_get_coord_scale(da, x, xscale),
-        yscale=_get_coord_scale(da, y, yscale),
+    n_sizes = (
+        np.unique(sample.coords["size"].values).size if "size" in sample.coords else 0
     )
-    if row is None and col is None:
-        pass
-    elif row is None:
-        defaults["col_wrap"] = _get_coord_wrap(da, col)
-    else:
-        defaults["row"] = row
+    use_cache_tiers = (
+        bool(active_caches)
+        and not per_size
+        and (
+            col == "size"
+            or row == "size"
+            or (col is None and row is None and n_sizes > 1)
+        )
+    )
 
+    eff_col, eff_row = col, row
+    if use_cache_tiers:
+        if row == "size":
+            eff_row = "cache_tier"
+        else:
+            eff_col = "cache_tier"
+
+    all_axis_coords = [c for c in (x, y, eff_row, eff_col) if c]
+
+    def _plot(sub_ds: XRData):
+        if use_cache_tiers:
+            sub_ds = _assign_cache_tier(sub_ds, active_caches)
+            da = sub_ds[data] if isinstance(sub_ds, xr.Dataset) else sub_ds
+            if "baseline" in sub_ds.attrs and "baseline" not in da.attrs:
+                da = da.assign_attrs(baseline=sub_ds.attrs["baseline"])
+            lone_coords = seq_remove(da.omb.coords_alone(), all_axis_coords)
+            da = squeeze_coords(da, lone_coords)
+            da = getattr(da.groupby(all_axis_coords), tier_reduce)(keep_attrs=True)
+            tier_order = _ordered_unique(
+                da.coords["cache_tier"].values, "cache_tier", active_caches
+            )
+            da = da.reindex(cache_tier=tier_order)
+            da = sorted_places(da)
+            conv = {
+                place: da.coords[place].astype(np.str_)
+                for place in da.omb.position_names()
+                if place in da.coords
+            }
+            if conv:
+                da = da.assign_coords(conv)
+            return _imshow_plot(da, x, y, data, eff_col, eff_row, xscale, yscale)
+
+        da = _prepare_data(sub_ds, data, all_axis_coords)
+        p = _imshow_plot(da, x, y, data, eff_col, eff_row, xscale, yscale)
+        _annotate_caches(p, active_caches, x=x, y=y, col=eff_col, row=eff_row)
+        return p
+
+    return _iter_and_plot(
+        ds, _plot, save, col=eff_col, row=eff_row, caches=active_caches
+    )
+
+
+def _line_plot(
+    da: xr.DataArray,
+    x: str,
+    y: str,
+    col: str | None,
+    row: str | None,
+    xscale: str | None,
+    yscale: str | None,
+    hue: str | None,
+):
+    """Render an xarray line plot (faceted or single axes)."""
+    defaults: dict[str, Any] = {
+        "x": x,
+        "xscale": _get_coord_scale(da, x, xscale),
+        "yscale": _get_coord_scale(da, y, yscale),
+    }
+    if col is not None:
+        defaults["col"] = col
+    if row is not None:
+        defaults["row"] = row
+    elif col is not None:
+        defaults["col_wrap"] = _get_coord_wrap(da, col)
     if hue is not None:
         defaults["hue"] = hue
 
     try:
         x_info = da.omb.get_coord(x)
-        da[x].attrs["standard_name"] = x_info.description
-        da[x].attrs["units"] = x_info.unit
-    except:
+        da = da.assign_coords(
+            {
+                x: da.coords[x].assign_attrs(
+                    standard_name=x_info.description, units=x_info.unit
+                )
+            }
+        )
+    except ValueError:
         pass
 
-    y_info = da.omb.get_coord(y)
-    da.attrs["standard_name"] = y_info.description
-    da.attrs["units"] = y_info.unit
-
-    ax = da.plot.line(**defaults)
-    return ax
+    desc, unit = _metric_display(da, y)
+    da = da.assign_attrs(standard_name=desc, units=unit)
+    p = da.plot.line(**defaults)
+    _annotate_baseline(p, _baseline_meta(da))
+    return p
 
 
 @cli.command("line")
-@debug_option
 @plot_save
+@plot_caches
 @common_plot_options(
     "--row", "--col", "--xscale", "--yscale", "--hue", __x="size", __y="bandwidth_gbs"
 )
 @pass_exps
-def line_command(exps, debug: bool, x, y, xscale, yscale, row, col, hue, save):
-    """Create a faceted line plot
+def line_command(exps, x, y, xscale, yscale, row, col, hue, save, caches):
+    """Create a (faceted) line plot, respecting `groupby`."""
+    ds = exps.stack.experiment
+    active_caches = caches or exps.caches
 
-    Advanced plotting functionality for plotting row/col data.
-    It respects the `groupby` command and will create a plot *per group*.
-    """
-    debug = debug or exps.debug
+    has_count, (row, col, hue) = _resolve_position_count(ds, row, col, hue)
+    all_axis_coords = [c for c in (x, row, col, hue) if c]
 
-    # get latest experiment in stack
-    ds: XRData | XRGroup = exps.stack.experiment
-
-    has_count = False
-    if isinstance(ds, XRGroup):
-        g1 = next(iter(ds.groups))
-        position_name = ds[g1].omb.position_name
-    else:
-        position_name = ds.omb.position_name
-    position_count = f"{position_name}_count"
-
-    def check_count(var):
-        nonlocal position_count, has_count
-        if var is None:
-            return var
-        if "count" in var:
-            has_count = True
-            return position_count
-        return var
-
-    row = check_count(row)
-    col = check_count(col)
-    hue = check_count(hue)
-
-    # Gather all coords that are requested.
-    all_axis_coords = [x, row, col, hue]
-    # Remove empty/none coords
-    all_axis_coords = list(filter(lambda coord: coord, all_axis_coords))
-
-    def _plot(ds):
-        nonlocal has_count
+    def _plot(sub_ds: XRData):
         if has_count:
-            ds = ds.omb.create_position_count_coord().drop_vars(ds.omb.position_names())
-        da = _prepare_data(ds, y, all_axis_coords)
-        if debug:
-            _pprint("line_command:")
-            _pprint(da)
-        return line(da, x, y, col, row, xscale, yscale, hue)
+            sub_ds = sub_ds.omb.create_position_count_coord().drop_vars(
+                sub_ds.omb.position_names()
+            )
+        da = _prepare_data(sub_ds, y, all_axis_coords)
+        p = _line_plot(da, x, y, col, row, xscale, yscale, hue)
+        _annotate_caches(p, active_caches, x=x, y=y, col=col, row=row)
+        return p
 
-    plots = []
-    if isinstance(ds, XRGroup):
-
-        # Figure out if there are indices we should remove
-        # E.g. when one uses col/row then we shouldn't put
-        # this information in the description
-        coords = _get_grouper_coords(ds.groupers)
-        # Retrieve the indices that are in col/row
-        remove_idxs = _coord_indices(coords, [col, row])
-        remove_idxs.sort()
-        for rem_idx in reversed(remove_idxs):
-            del coords[rem_idx]
-        description_str = _coords_to_description(coords)
-        # In case we don't need it, simply don't add a super title
-        add_suptitle = len(description_str) > 0
-
-        for value, grp in ds:
-            p = _plot(grp)
-            if add_suptitle:
-                value = _remove_indices(value, remove_idxs)
-                value_str = _values_to_title(value)
-                p.fig.suptitle(f"{description_str} = {value_str}")
-            save.save(p.fig, group=value)
-            plots.append(p)
-
-    else:
-        p = _plot(ds)
-        save.save(p.fig)
-        plots.append(p)
-
-    return plots
+    return _iter_and_plot(ds, _plot, save, col=col, row=row, caches=active_caches)
 
 
 @cli.command("sns")
-@debug_option
 @plot_save
+@plot_caches
 @common_plot_options(
     "--row",
     "--col",
@@ -1942,105 +2225,1054 @@ def line_command(exps, debug: bool, x, y, xscale, yscale, row, col, hue, save):
 )
 @pass_exps
 def backend_command(
-    exps, debug: bool, backend, x, y, xscale, yscale, row, col, hue, style, save
+    exps, backend, x, y, xscale, yscale, row, col, hue, style, save, caches
 ):
-    """Create a faceted line plot
-
-    Advanced plotting functionality for plotting row/col data.
-    It respects the `groupby` command and will create a plot *per group*.
-    """
-    import seaborn as sns
-
-    debug = debug or exps.debug
-
-    # get latest experiment in stack
-    ds: XRData | XRGroup = exps.stack.experiment
+    """Create a seaborn plot, respecting `groupby`."""
+    try:
+        import seaborn as sns
+    except ImportError as exc:
+        raise click.ClickException(
+            "The 'sns' command requires the 'seaborn' package to be installed."
+        ) from exc
 
     if hasattr(sns, backend):
         sns_plot = getattr(sns, backend)
     elif hasattr(sns, f"{backend}plot"):
         sns_plot = getattr(sns, f"{backend}plot")
+    else:
+        raise click.BadParameter(f"Unknown seaborn plot backend '{backend}'.")
 
-    has_count = False
-    position_name = ds.omb.position_name
-    position_count = f"{position_name}_count"
+    ds = exps.stack.experiment
+    sample = _sample_dataset(ds)
+    active_caches = caches or exps.caches
 
-    def check_count(var):
-        nonlocal position_count, has_count
-        if var is None:
-            return var
-        if "count" in var:
-            has_count = True
-            return position_count
-        return var
+    has_count, (row, col, hue, style) = _resolve_position_count(
+        ds, row, col, hue, style
+    )
+    resolved_xscale = _get_coord_scale(sample, x, xscale)
+    resolved_yscale = _get_coord_scale(sample, y, yscale)
+    all_axis_coords = [c for c in (x, row, col, hue, style) if c]
 
-    row = check_count(row)
-    col = check_count(col)
-    hue = check_count(hue)
-    style = check_count(style)
-    xscale = _get_coord_scale(ds, x, xscale)
-    yscale = _get_coord_scale(ds, y, yscale)
+    def _plot(sub_ds: XRData):
+        if has_count:
+            sub_ds = sub_ds.omb.create_position_count_coord().drop_vars(
+                sub_ds.omb.position_names()
+            )
+        da = _prepare_data(sub_ds, y, all_axis_coords)
+        df = da.to_dataset().to_dataframe().reset_index()
 
-    if has_count:
-        ds = ds.omb.create_position_count_coord().drop_vars(ds.omb.position_names())
-
-    all_axis_coords = [x, row, col, hue, style]
-    # Remove empty/none coords
-    all_axis_coords = list(filter(lambda coord: coord, all_axis_coords))
-
-    def _plot(ds):
-        da = _prepare_data(ds, y, all_axis_coords)
-
-        # Convert while retaining most dimensions
-        df = da.to_dataset().to_dataframe()
-        da = df.reset_index()
-        if debug:
-            _pprint(f"{backend}_command:")
-            _pprint(da)
-        if not (col is None and row is None):
+        scale_kwargs = {
+            k: v
+            for k, v in (("xscale", resolved_xscale), ("yscale", resolved_yscale))
+            if v is not None
+        }
+        if col is not None or row is not None:
             g = sns.FacetGrid(
-                da, row=row, col=col, sharex=True, sharey=True, despine=True
+                df, row=row, col=col, sharex=True, sharey=True, despine=True
             )
-            return g.map(
-                sns_plot,
-                data=da,
-                x=x,
-                y=y,
-                hue=hue,
-                style=style,
-                # xscale=xscale,yscale=yscale,
+            g.map_dataframe(sns_plot, x=x, y=y, hue=hue, style=style)
+            if scale_kwargs:
+                g.set(**scale_kwargs)
+            if hue is not None or style is not None:
+                g.add_legend()
+            _annotate_caches(g, active_caches, x=x, y=y, col=col, row=row)
+            _annotate_baseline(g, _baseline_meta(sub_ds))
+            return g
+
+        ax = sns_plot(data=df, x=x, y=y, hue=hue, style=style)
+        if scale_kwargs and hasattr(ax, "set"):
+            ax.set(**scale_kwargs)
+        _annotate_caches(ax, active_caches, x=x, y=y, col=col, row=row)
+        _annotate_baseline(ax, _baseline_meta(sub_ds))
+        return ax
+
+    return _iter_and_plot(ds, _plot, save, col=col, row=row, caches=active_caches)
+
+
+def _placement_labels(ds: XRData, over: str | None = None) -> np.ndarray:
+    """Build per-row placement identifier strings for envelope extrema labeling."""
+    if over is not None:
+        if over not in ds.coords:
+            raise click.BadParameter(
+                f"Coordinate '{over}' for --over not found. Available: {list(ds.coords)}"
             )
-        return sns_plot(
-            data=da,
-            x=x,
-            y=y,
-            # xscale=xscale, yscale=yscale,
-            hue=hue,
-            style=style,
+        return ds.coords[over].values.astype(str)
+
+    pos_names = ds.omb.position_names()
+    if pos_names:
+        cols = [ds.coords[p].values.astype(str) for p in pos_names]
+        if len(cols) <= 4:
+            return np.array(["; ".join(row) for row in zip(*cols)], dtype=str)
+        return np.array(
+            [f"{row[0]}; {row[1]}; ...; {row[-1]}" for row in zip(*cols)], dtype=str
+        )
+    return np.arange(ds.sizes["benchmark"]).astype(str)
+
+
+def _dataset_to_frame(
+    ds: XRData, data_col: str, coord_cols: Sequence[str]
+) -> pd.DataFrame:
+    """Extract only `data_col` and `coord_cols` from `ds` into a flat DataFrame."""
+    da = ds[data_col] if isinstance(ds, xr.Dataset) else ds
+    cols: dict[str, Any] = {data_col: da.values}
+    for c in coord_cols:
+        if c in ds.coords and c not in cols:
+            cols[c] = ds.coords[c].values
+    return pd.DataFrame(cols)
+
+
+def _dataset_to_frame_multi(
+    ds: XRData, data_cols: Sequence[str], coord_cols: Sequence[str]
+) -> pd.DataFrame:
+    """Extract multiple `data_cols` and `coord_cols` from `ds` into a flat DataFrame."""
+    cols: dict[str, Any] = {}
+    for c in coord_cols:
+        if c in ds.coords and c not in cols:
+            cols[c] = ds.coords[c].values
+    if isinstance(ds, xr.Dataset):
+        for v in data_cols:
+            cols[v] = ds[v].values
+    else:
+        cols[data_cols[0]] = ds.values
+    return pd.DataFrame(cols)
+
+
+@cli.command("envelope")
+@plot_save
+@plot_caches
+@common_plot_options(
+    "--row", "--col", "--hue", "--xscale", "--yscale", __x="size", __y="bandwidth_gbs"
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["envelope", "sensitivity", "both"]),
+    default="envelope",
+    show_choices=True,
+    help=(
+        "Plot placement min/IQR/median/max bands ('envelope'), "
+        "max/min sensitivity ratio ('sensitivity'), or both stacked ('both')."
+    ),
+)
+@click.option(
+    "--extrema/--no-extrema",
+    default=None,
+    help=(
+        "Overlay the best and worst individual placement curves on the envelope plot "
+        "(defaults to enabled when --hue is not set)."
+    ),
+)
+@click.option(
+    "--over",
+    type=str,
+    default=None,
+    help="Coordinate name defining individual runs/placements for extrema labeling.",
+)
+@pass_exps
+def envelope_command(
+    exps, x, y, xscale, yscale, row, col, hue, mode, extrema, over, save, caches
+):
+    """Plot placement distribution envelopes (min–IQR–median–max) and/or sensitivity."""
+    ds = exps.stack.experiment
+    sample = _sample_dataset(ds)
+    active_caches = caches or exps.caches
+
+    show_extrema = (hue is None) if extrema is None else extrema
+    base_meta = _baseline_meta(sample)
+    resolved_xscale = _get_coord_scale(sample, x, xscale)
+    resolved_yscale = _get_coord_scale(sample, y, yscale)
+    x_label = _format_coord_label(sample, x)
+    y_label = _format_coord_label(sample, y)
+
+    def _draw_envelope_panel(ax, sub_df: pd.DataFrame, add_legend: bool) -> None:
+        hue_vals = (
+            _ordered_unique(sub_df[hue].values, hue, active_caches)
+            if hue is not None
+            else [None]
+        )
+        prop_cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0"])
+
+        for h_idx, h_val in enumerate(hue_vals):
+            color = prop_cycle[h_idx % len(prop_cycle)]
+            hdf = sub_df if h_val is None else sub_df[sub_df[hue] == h_val]
+            if hdf.empty:
+                continue
+
+            grouped = hdf.groupby(x, observed=True)[y]
+            stats = pd.DataFrame(
+                {
+                    "min": grouped.min(),
+                    "q25": grouped.quantile(0.25),
+                    "median": grouped.median(),
+                    "q75": grouped.quantile(0.75),
+                    "max": grouped.max(),
+                }
+            ).sort_index()
+            xs = stats.index.to_numpy()
+
+            ax.fill_between(
+                xs,
+                stats["min"].to_numpy(),
+                stats["max"].to_numpy(),
+                color=color,
+                alpha=0.14,
+                label="min–max" if h_val is None else None,
+            )
+            ax.fill_between(
+                xs,
+                stats["q25"].to_numpy(),
+                stats["q75"].to_numpy(),
+                color=color,
+                alpha=0.32,
+                label="IQR (25–75%)" if h_val is None else None,
+            )
+            ax.plot(
+                xs,
+                stats["median"].to_numpy(),
+                color=color,
+                linewidth=1.8,
+                label="median" if h_val is None else str(h_val),
+            )
+
+            if show_extrema and "_placement" in hdf.columns:
+                p_counts = hdf.groupby("_placement")[x].nunique()
+                min_coverage = max(1, int(0.5 * len(xs)))
+                eligible = p_counts[p_counts >= min_coverage].index
+                cand_df = (
+                    hdf[hdf["_placement"].isin(eligible)] if len(eligible) > 0 else hdf
+                )
+                p_scores = cand_df.groupby("_placement")[y].median()
+                if len(p_scores) >= 2:
+                    best_p = p_scores.idxmax()
+                    worst_p = p_scores.idxmin()
+                    best_s = (
+                        cand_df[cand_df["_placement"] == best_p]
+                        .groupby(x, observed=True)[y]
+                        .median()
+                        .sort_index()
+                    )
+                    worst_s = (
+                        cand_df[cand_df["_placement"] == worst_p]
+                        .groupby(x, observed=True)[y]
+                        .median()
+                        .sort_index()
+                    )
+                    prefix = f"{h_val} " if h_val is not None else ""
+                    ax.plot(
+                        best_s.index.to_numpy(),
+                        best_s.to_numpy(),
+                        linestyle="--",
+                        linewidth=1.2,
+                        color="tab:green" if h_val is None else color,
+                        alpha=0.9,
+                        label=f"{prefix}best ({best_p})",
+                    )
+                    ax.plot(
+                        worst_s.index.to_numpy(),
+                        worst_s.to_numpy(),
+                        linestyle=":",
+                        linewidth=1.3,
+                        color="tab:red" if h_val is None else color,
+                        alpha=0.9,
+                        label=f"{prefix}worst ({worst_p})",
+                    )
+
+        if resolved_xscale:
+            ax.set_xscale(resolved_xscale)
+        if resolved_yscale:
+            ax.set_yscale(resolved_yscale)
+        if base_meta is not None:
+            ax.axhline(
+                float(base_meta["ref"]),
+                color="0.25",
+                linestyle=":",
+                linewidth=1.1,
+                zorder=2,
+            )
+        ax.grid(True, which="major", alpha=0.25)
+        if add_legend:
+            ax.legend(fontsize="x-small", framealpha=0.85)
+
+    def _draw_sensitivity_panel(ax, sub_df: pd.DataFrame, add_legend: bool) -> None:
+        hue_vals = (
+            _ordered_unique(sub_df[hue].values, hue, active_caches)
+            if hue is not None
+            else [None]
+        )
+        prop_cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0"])
+        for h_idx, h_val in enumerate(hue_vals):
+            color = prop_cycle[h_idx % len(prop_cycle)]
+            hdf = sub_df if h_val is None else sub_df[sub_df[hue] == h_val]
+            if hdf.empty:
+                continue
+            grouped = hdf.groupby(x, observed=True)[y]
+            vmin = grouped.min().sort_index()
+            vmax = grouped.max().sort_index()
+            ratio = np.where(
+                vmin.to_numpy() > 0, vmax.to_numpy() / vmin.to_numpy(), np.nan
+            )
+            ax.plot(
+                vmin.index.to_numpy(),
+                ratio,
+                color=color,
+                linewidth=1.6,
+                marker="o",
+                markersize=2.5,
+                label=str(h_val) if h_val is not None else "max / min",
+            )
+        ax.axhline(1.0, color="0.5", linestyle=":", linewidth=0.9)
+        if resolved_xscale:
+            ax.set_xscale(resolved_xscale)
+        ax.grid(True, which="major", alpha=0.25)
+        if add_legend and hue is not None:
+            ax.legend(fontsize="x-small", framealpha=0.85)
+
+    def _plot(sub_ds: XRData):
+        need_coords = [c for c in (x, col, row, hue) if c]
+        df = _dataset_to_frame(sub_ds, y, need_coords)
+        if show_extrema:
+            df["_placement"] = _placement_labels(sub_ds, over=over)
+
+        col_vals = (
+            _ordered_unique(df[col].values, col, active_caches)
+            if col is not None
+            else None
+        )
+        row_vals = (
+            _ordered_unique(df[row].values, row, active_caches)
+            if row is not None
+            else None
         )
 
-    plots = []
-    if isinstance(ds, XRGroup):
-        name = ds.groupers[0].group.name
-        try:
-            name_data = OMBAccessor.get_coord(name)
-        except ValueError:
-            # We have to create a fake one
-            name_data = OMBAccessor.Coord(name, name, name)
+        if mode == "both":
+            ncols = len(col_vals) if col_vals is not None else 1
+            base_rows = len(row_vals) if row_vals is not None else 1
+            fig, raw_axs = plt.subplots(
+                base_rows * 2,
+                ncols,
+                figsize=(4.6 * ncols, 4.8 * base_rows),
+                sharex=True,
+                squeeze=False,
+                gridspec_kw={"height_ratios": [2.2, 1.0] * base_rows},
+            )
+            name_dicts = np.full(raw_axs.shape, None, dtype=object)
+            r_iter = row_vals if row_vals is not None else [None]
+            c_iter = col_vals if col_vals is not None else [None]
+            for r_i, rv in enumerate(r_iter):
+                for c_i, cv in enumerate(c_iter):
+                    mask = np.ones(len(df), dtype=bool)
+                    nd: dict[str, Any] = {}
+                    title_parts = []
+                    if rv is not None:
+                        mask &= df[row].values == rv
+                        nd[row] = rv
+                        title_parts.append(f"{row} = {rv}")
+                    if cv is not None:
+                        mask &= df[col].values == cv
+                        nd[col] = cv
+                        title_parts.append(f"{col} = {cv}")
+                    panel_df = df.loc[mask]
+                    ax_env = raw_axs[2 * r_i, c_i]
+                    ax_sens = raw_axs[2 * r_i + 1, c_i]
+                    name_dicts[2 * r_i, c_i] = nd
+                    name_dicts[2 * r_i + 1, c_i] = nd
+                    if title_parts:
+                        ax_env.set_title(", ".join(title_parts))
+                    _draw_envelope_panel(
+                        ax_env, panel_df, add_legend=(r_i == 0 and c_i == 0)
+                    )
+                    _draw_sensitivity_panel(ax_sens, panel_df, add_legend=False)
+                    if c_i == 0:
+                        ax_env.set_ylabel(y_label)
+                        ax_sens.set_ylabel("max / min")
+                    if r_i == base_rows - 1:
+                        ax_sens.set_xlabel(x_label)
+            fp = _FacetPlot(fig=fig, axs=raw_axs, name_dicts=name_dicts)
+        else:
+            fp = _make_facet_plot(
+                col_vals, row_vals, col, row, sharex=True, sharey=True
+            )
+            nrows, ncols = fp.axs.shape
+            for r_i in range(nrows):
+                for c_i in range(ncols):
+                    ax = fp.axs[r_i, c_i]
+                    nd = fp.name_dicts[r_i, c_i]
+                    if nd is None or not ax.get_visible():
+                        continue
+                    mask = np.ones(len(df), dtype=bool)
+                    for k, v in nd.items():
+                        mask &= df[k].values == v
+                    panel_df = df.loc[mask]
+                    is_first = r_i == 0 and c_i == 0
+                    if mode == "envelope":
+                        _draw_envelope_panel(ax, panel_df, add_legend=is_first)
+                        if c_i == 0:
+                            ax.set_ylabel(y_label)
+                    else:
+                        _draw_sensitivity_panel(ax, panel_df, add_legend=is_first)
+                        if c_i == 0:
+                            ax.set_ylabel("Sensitivity (max / min)")
+                    if r_i == nrows - 1 or (
+                        r_i + 1 < nrows and not fp.axs[r_i + 1, c_i].get_visible()
+                    ):
+                        ax.set_xlabel(x_label)
 
-        for value, grp in ds:
-            p = _plot(grp)
-            p.fig.suptitle(f"{name_data.description} = {value}")
-            plots.append(p)
+        _annotate_caches(
+            fp,
+            active_caches,
+            x=x,
+            y=y if mode == "envelope" else None,
+            col=col,
+            row=row,
+        )
+        fp.fig.tight_layout(rect=[0, 0, 1, 0.94] if isinstance(ds, XRGroup) else None)
+        return fp
 
-    else:
-        p = _plot(ds)
-        plots.append(p)
+    return _iter_and_plot(ds, _plot, save, col=col, row=row, caches=active_caches)
 
-    if save:
-        save.save()
 
-    return plots
+def _log_cell_edges(values: np.ndarray) -> np.ndarray:
+    """Compute log-space cell edges around sorted positive 1D coordinate values."""
+    vals = np.asarray(values, dtype=np.float64)
+    if len(vals) == 1:
+        return np.array([vals[0] / np.sqrt(2.0), vals[0] * np.sqrt(2.0)])
+    log_v = np.log10(vals)
+    mids = 0.5 * (log_v[:-1] + log_v[1:])
+    first = log_v[0] - 0.5 * (log_v[1] - log_v[0])
+    last = log_v[-1] + 0.5 * (log_v[-1] - log_v[-2])
+    return 10.0 ** np.concatenate(([first], mids, [last]))
+
+
+@cli.command("scaling")
+@plot_save
+@plot_caches
+@common_plot_options("--row", "--col", __data="bandwidth_gbs")
+@click.option(
+    "--add",
+    "extra_files",
+    type=click.Path(exists=True),
+    multiple=True,
+    help="Additional benchmark file(s) with other thread counts to include in scaling.",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["surface", "curves"]),
+    default="surface",
+    show_choices=True,
+    help=(
+        "2D heatmap of size × nthreads ('surface') or 1D scaling curves vs nthreads "
+        "per cache tier/size ('curves')."
+    ),
+)
+@click.option(
+    "--metric",
+    type=click.Choice(["raw", "speedup", "efficiency"]),
+    default="raw",
+    show_choices=True,
+    help=(
+        "Metric to display: raw values ('raw'), speedup vs lowest thread count "
+        "('speedup'), or parallel scaling efficiency ('efficiency')."
+    ),
+)
+@click.option(
+    "--reduce",
+    "reduce_func",
+    type=click.Choice(["max", "median", "mean", "min"]),
+    default="max",
+    show_choices=True,
+    help="Reduction across placements at each (nthreads, size) point.",
+)
+@pass_exps
+def scaling_command(
+    exps, data, row, col, extra_files, mode, metric, reduce_func, save, caches
+):
+    """Create multi-thread scaling surface or curve plots across thread counts."""
+    ds = exps.stack.experiment
+    active_caches = caches or exps.caches
+
+    if extra_files:
+        if isinstance(ds, XRGroup):
+            raise click.UsageError(
+                "Cannot use --add on a grouped experiment; merge or pass --add before groupby."
+            )
+        # Align added files to any coordinate filters already applied to `ds`
+        filter_coords = [
+            c
+            for c in ("method", "kernel", "first_touch", "elem_bytes")
+            if c in ds.coords
+        ]
+        allowed = {c: set(np.unique(ds.coords[c].values)) for c in filter_coords}
+        extra_dss = []
+        for f in extra_files:
+            eds = OMBAccessor.read(f)
+            mask = np.ones(eds.sizes["benchmark"], dtype=bool)
+            for c, vals in allowed.items():
+                if c in eds.coords:
+                    mask &= np.isin(eds.coords[c].values, list(vals))
+            extra_dss.append(eds.isel(benchmark=mask.nonzero()[0]))
+        ds = _concat_experiments([ds, *extra_dss])
+
+    sample = _sample_dataset(ds)
+    if "nthreads" not in sample.coords:
+        raise click.UsageError(
+            "Dataset is missing the 'nthreads' coordinate needed for scaling plots."
+        )
+    if np.unique(sample.coords["nthreads"].values).size < 2:
+        _log.warning(
+            "scaling plot has fewer than 2 distinct thread counts; "
+            "use 'merge' or '--add' to combine multiple ompN benchmark files"
+        )
+
+    raw_label = _format_coord_label(sample, data)
+
+    def _transform_metric(
+        pivot: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, str]:
+        nts = pivot.index.to_numpy(dtype=np.float64)
+        n_ref = nts[0]
+        if metric == "raw":
+            return pivot, raw_label
+        ref_row = pivot.iloc[0].replace(0, np.nan)
+        speedup = pivot.divide(ref_row, axis=1)
+        if metric == "speedup":
+            return speedup, f"Speedup vs {int(n_ref)}T"
+        eff = speedup.divide(nts / n_ref, axis=0)
+        return eff, f"Scaling efficiency vs {int(n_ref)}T"
+
+    def _plot(sub_ds: XRData):
+        need_coords = [c for c in ("nthreads", "size", col, row) if c]
+        df = _dataset_to_frame(sub_ds, data, need_coords)
+        col_vals = (
+            _ordered_unique(df[col].values, col, active_caches)
+            if col is not None
+            else None
+        )
+        row_vals = (
+            _ordered_unique(df[row].values, row, active_caches)
+            if row is not None
+            else None
+        )
+
+        if mode == "surface":
+            fp = _make_facet_plot(
+                col_vals,
+                row_vals,
+                col,
+                row,
+                sharex=True,
+                sharey=True,
+                panel_width=4.6,
+                panel_height=3.4,
+            )
+            nrows, ncols = fp.axs.shape
+
+            # Precompute all panel pivots to share color limits across facets
+            panel_grids: dict[tuple[int, int], pd.DataFrame] = {}
+            cbar_label = raw_label
+            vmin, vmax = np.inf, -np.inf
+            for r_i in range(nrows):
+                for c_i in range(ncols):
+                    nd = fp.name_dicts[r_i, c_i]
+                    if nd is None or not fp.axs[r_i, c_i].get_visible():
+                        continue
+                    mask = np.ones(len(df), dtype=bool)
+                    for k, v in nd.items():
+                        mask &= df[k].values == v
+                    pdf = df.loc[mask]
+                    if pdf.empty:
+                        continue
+                    piv = (
+                        pdf.pivot_table(
+                            index="nthreads",
+                            columns="size",
+                            values=data,
+                            aggfunc=reduce_func,
+                            observed=True,
+                        )
+                        .sort_index(axis=0)
+                        .sort_index(axis=1)
+                    )
+                    piv, cbar_label = _transform_metric(piv)
+                    panel_grids[(r_i, c_i)] = piv
+                    vals = piv.to_numpy(dtype=np.float64)
+                    if np.isfinite(vals).any():
+                        vmin = min(vmin, float(np.nanmin(vals)))
+                        vmax = max(vmax, float(np.nanmax(vals)))
+
+            if not np.isfinite(vmin):
+                vmin, vmax = 0.0, 1.0
+
+            mesh = None
+            for (r_i, c_i), piv in panel_grids.items():
+                ax = fp.axs[r_i, c_i]
+                xs = piv.columns.to_numpy(dtype=np.float64)
+                nts = piv.index.to_numpy(dtype=np.int64)
+                x_edges = _log_cell_edges(xs)
+                y_edges = np.arange(len(nts) + 1, dtype=np.float64) - 0.5
+                mesh = ax.pcolormesh(
+                    x_edges,
+                    y_edges,
+                    piv.to_numpy(dtype=np.float64),
+                    cmap="viridis",
+                    shading="flat",
+                    vmin=vmin,
+                    vmax=vmax,
+                )
+                ax.set_xscale("log")
+                ax.set_yticks(np.arange(len(nts)))
+                ax.set_yticklabels([str(n) for n in nts])
+                if c_i == 0:
+                    ax.set_ylabel("Threads")
+                if r_i == nrows - 1 or (
+                    r_i + 1 < nrows and not fp.axs[r_i + 1, c_i].get_visible()
+                ):
+                    ax.set_xlabel("Memory [MB]")
+
+            _annotate_caches(fp, active_caches, x="size", col=col, row=row)
+            top = 0.92 if isinstance(ds, XRGroup) else 0.98
+            fp.fig.tight_layout(rect=[0, 0, 0.83, top])
+            if mesh is not None:
+                cax = fp.fig.add_axes([0.85, 0.14, 0.025, top - 0.22])
+                fp.fig.colorbar(mesh, cax=cax, label=cbar_label)
+            return fp
+
+        # mode == "curves": bandwidth / speedup / efficiency vs nthreads per cache tier or size
+        if active_caches:
+            df["_series"] = [
+                _cache_tier_label(float(s), active_caches) for s in df["size"].values
+            ]
+            series_order = _ordered_unique(
+                df["_series"].values, "cache_tier", active_caches
+            )
+            legend_title = "Cache tier"
+        else:
+            uniq_sizes = np.sort(np.unique(df["size"].values))
+            if len(uniq_sizes) > 8:
+                pick = np.unique(np.linspace(0, len(uniq_sizes) - 1, 8, dtype=int))
+                uniq_sizes = uniq_sizes[pick]
+                df = df[df["size"].isin(uniq_sizes)].copy()
+            df["_series"] = [f"{s:g} MB" for s in df["size"].values]
+            series_order = [f"{s:g} MB" for s in uniq_sizes]
+            legend_title = "Memory"
+
+        fp = _make_facet_plot(col_vals, row_vals, col, row, sharex=True, sharey=True)
+        prop_cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0"])
+        series_colors = {
+            s: prop_cycle[i % len(prop_cycle)] for i, s in enumerate(series_order)
+        }
+        nrows, ncols = fp.axs.shape
+        for r_i in range(nrows):
+            for c_i in range(ncols):
+                ax = fp.axs[r_i, c_i]
+                nd = fp.name_dicts[r_i, c_i]
+                if nd is None or not ax.get_visible():
+                    continue
+                mask = np.ones(len(df), dtype=bool)
+                for k, v in nd.items():
+                    mask &= df[k].values == v
+                pdf = df.loc[mask]
+                if pdf.empty:
+                    continue
+                piv = pdf.pivot_table(
+                    index="nthreads",
+                    columns="_series",
+                    values=data,
+                    aggfunc=reduce_func,
+                    observed=True,
+                ).sort_index(axis=0)
+                cols_present = [s for s in series_order if s in piv.columns]
+                piv = piv[cols_present]
+                piv, y_label_metric = _transform_metric(piv)
+
+                nts = piv.index.to_numpy(dtype=np.float64)
+                for s_name in cols_present:
+                    ax.plot(
+                        nts,
+                        piv[s_name].to_numpy(dtype=np.float64),
+                        marker="o",
+                        linewidth=1.6,
+                        color=series_colors[s_name],
+                        label=s_name,
+                    )
+                if metric == "efficiency":
+                    ax.axhline(1.0, color="0.5", linestyle="--", linewidth=0.9)
+                elif metric == "speedup":
+                    ax.plot(
+                        nts,
+                        nts / nts[0],
+                        color="0.5",
+                        linestyle="--",
+                        linewidth=0.9,
+                    )
+                ax.set_xticks(nts)
+                ax.set_xticklabels([str(int(n)) for n in nts])
+                ax.grid(True, alpha=0.25)
+                if r_i == 0 and c_i == 0:
+                    handles = [
+                        plt.Line2D(
+                            [0],
+                            [0],
+                            marker="o",
+                            linewidth=1.6,
+                            color=series_colors[s],
+                            label=s,
+                        )
+                        for s in series_order
+                    ]
+                    if metric in ("efficiency", "speedup"):
+                        handles.append(
+                            plt.Line2D(
+                                [0],
+                                [0],
+                                linestyle="--",
+                                linewidth=0.9,
+                                color="0.5",
+                                label="ideal",
+                            )
+                        )
+                    ax.legend(
+                        handles=handles,
+                        title=legend_title,
+                        fontsize="x-small",
+                        framealpha=0.85,
+                    )
+                if c_i == 0:
+                    ax.set_ylabel(y_label_metric)
+                if r_i == nrows - 1 or (
+                    r_i + 1 < nrows and not fp.axs[r_i + 1, c_i].get_visible()
+                ):
+                    ax.set_xlabel("Threads")
+
+        fp.fig.tight_layout(rect=[0, 0, 1, 0.94] if isinstance(ds, XRGroup) else None)
+        return fp
+
+    return _iter_and_plot(ds, _plot, save, col=col, row=row, caches=active_caches)
+
+
+def _classify_topology(ds: XRData, classify: str) -> tuple[np.ndarray, list[str]]:
+    """Classify each benchmark row's thread placement into a topology class label."""
+    pos_name = ds.omb.position_name
+    pos_names = ds.omb.position_names()
+    if not pos_names:
+        raise click.UsageError(
+            "Current dataset has no place_* or domain_* coordinates to classify."
+        )
+
+    if classify == "count":
+        ds_cnt = ds.omb.create_position_count_coord()
+        labels = ds_cnt.coords[f"{pos_name}_count"].values.astype(str)
+        return labels, sorted_places(list(np.unique(labels)))
+
+    cols = [ds.coords[p].values.astype(str) for p in pos_names]
+    n_threads = len(pos_names)
+    distinct_counts = [len(set(row)) for row in zip(*cols)]
+
+    if classify == "distinct":
+        labels = np.array(
+            [f"{k} {pos_name}{'s' if k != 1 else ''}" for k in distinct_counts],
+            dtype=str,
+        )
+        order = [
+            f"{k} {pos_name}{'s' if k != 1 else ''}"
+            for k in sorted(set(distinct_counts))
+        ]
+        return labels, order
+
+    # classify == "locality"
+    labels_list: list[str] = []
+    for k in distinct_counts:
+        if k == 1:
+            labels_list.append(f"intra-{pos_name}")
+        elif k == n_threads:
+            labels_list.append(f"inter-{pos_name}")
+        else:
+            labels_list.append(f"{k}-{pos_name}s")
+    labels = np.array(labels_list, dtype=str)
+
+    order: list[str] = []
+    for k in sorted(set(distinct_counts)):
+        if k == 1:
+            order.append(f"intra-{pos_name}")
+        elif k == n_threads:
+            order.append(f"inter-{pos_name}")
+        else:
+            order.append(f"{k}-{pos_name}s")
+    return labels, order
+
+
+def _draw_distribution_groups(
+    ax,
+    positions: Sequence[float],
+    groups: Sequence[np.ndarray],
+    colors: Sequence[str],
+    style: str,
+    width: float,
+    rng: np.random.Generator,
+) -> None:
+    """Draw violin/box/individual-point distributions on `ax` at `positions`."""
+    show_violin = style in ("violin", "violin+points")
+    show_box = style == "box+points"
+    show_points = style in ("violin+points", "box+points", "points")
+
+    for pos, vals, color in zip(positions, groups, colors):
+        vals = vals[np.isfinite(vals)]
+        if len(vals) == 0:
+            continue
+
+        if show_violin:
+            if len(vals) >= 2 and np.ptp(vals) > 0:
+                vp = ax.violinplot(
+                    [vals],
+                    positions=[pos],
+                    widths=width,
+                    showmeans=False,
+                    showmedians=True,
+                    showextrema=False,
+                )
+                for body in vp["bodies"]:
+                    body.set_facecolor(color)
+                    body.set_edgecolor(color)
+                    body.set_alpha(0.32)
+                if "cmedians" in vp:
+                    vp["cmedians"].set_color(color)
+                    vp["cmedians"].set_linewidth(1.8)
+            else:
+                ax.hlines(
+                    float(np.median(vals)),
+                    pos - width * 0.35,
+                    pos + width * 0.35,
+                    colors=color,
+                    linewidth=2.0,
+                )
+
+        if show_box:
+            bp = ax.boxplot(
+                [vals],
+                positions=[pos],
+                widths=width * 0.65,
+                patch_artist=True,
+                showfliers=False,
+                medianprops={"color": "black", "linewidth": 1.6},
+                whiskerprops={"color": color, "linewidth": 1.1},
+                capprops={"color": color, "linewidth": 1.1},
+                boxprops={"facecolor": color, "edgecolor": color, "alpha": 0.32},
+            )
+            _ = bp
+
+        if show_points:
+            jitter_scale = width * (0.28 if style == "points" else 0.16)
+            jitter = rng.uniform(-jitter_scale, jitter_scale, size=len(vals))
+            ax.scatter(
+                pos + jitter,
+                vals,
+                s=11 if len(vals) < 120 else 7,
+                color=color,
+                alpha=0.55 if len(vals) < 120 else 0.35,
+                edgecolors="none",
+                zorder=3,
+            )
+            if style == "points":
+                med = float(np.median(vals))
+                ax.hlines(
+                    med,
+                    pos - width * 0.35,
+                    pos + width * 0.35,
+                    colors="black",
+                    linewidth=1.8,
+                    zorder=4,
+                )
+
+
+@cli.command("topology")
+@plot_save
+@plot_caches
+@common_plot_options("--row", "--col", "--yscale", __y="bandwidth_gbs")
+@click.option(
+    "--classify",
+    type=click.Choice(["locality", "count", "distinct"]),
+    default="locality",
+    show_choices=True,
+    help=(
+        "How to group placements: 'locality' (intra- vs inter-domain), "
+        "'count' (exact <pos>_count tuple), or 'distinct' (number of unique domains/places)."
+    ),
+)
+@click.option(
+    "--style",
+    type=click.Choice(["violin+points", "violin", "box+points", "points"]),
+    default="violin+points",
+    show_choices=True,
+    help=(
+        "Distribution style: overlay individual points on violins ('violin+points'), "
+        "raw individual strip points only ('points'), 'box+points', or 'violin'."
+    ),
+)
+@click.option(
+    "--by-tier/--no-by-tier",
+    default=True,
+    help="Split distributions by cache tier when --caches is provided (default: enabled).",
+)
+@pass_exps
+def topology_command(exps, y, yscale, row, col, classify, style, by_tier, save, caches):
+    """Plot bandwidth distributions by thread-placement topology class.
+
+    Defaults to `violin+points` so individual observations are overlaid on the
+    density estimate; use `--style points` to inspect individual observations alone.
+    """
+    ds = exps.stack.experiment
+    sample = _sample_dataset(ds)
+    active_caches = caches or exps.caches
+
+    resolved_yscale = _get_coord_scale(sample, y, yscale)
+    base_meta = _baseline_meta(sample)
+    y_label = _format_coord_label(sample, y)
+    use_tiers = bool(active_caches) and by_tier and "size" in sample.coords
+    facet_by_tier = use_tiers and col is None and row is None
+    eff_col = "cache_tier" if facet_by_tier else col
+    eff_row = row
+
+    def _plot(sub_ds: XRData):
+        topo_labels, topo_order = _classify_topology(sub_ds, classify)
+        need_coords = [c for c in ("size", col, row) if c]
+        df = _dataset_to_frame(sub_ds, y, need_coords)
+        df["topology_class"] = topo_labels
+
+        if use_tiers:
+            df["cache_tier"] = [
+                _cache_tier_label(float(s), active_caches) for s in df["size"].values
+            ]
+
+        col_vals = (
+            _ordered_unique(df[eff_col].values, eff_col, active_caches)
+            if eff_col is not None
+            else None
+        )
+        row_vals = (
+            _ordered_unique(df[eff_row].values, eff_row, active_caches)
+            if eff_row is not None
+            else None
+        )
+
+        # Group side-by-side by topology_class on a cache_tier x-axis when faceted elsewhere
+        grouped_x_by_tier = use_tiers and not facet_by_tier
+        panel_w = max(4.2, 0.85 * len(topo_order) + 2.0)
+        fp = _make_facet_plot(
+            col_vals,
+            row_vals,
+            eff_col,
+            eff_row,
+            sharex=True,
+            sharey=True,
+            panel_width=min(panel_w, 7.5),
+            panel_height=3.6,
+        )
+        prop_cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0"])
+        topo_colors = {
+            t: prop_cycle[i % len(prop_cycle)] for i, t in enumerate(topo_order)
+        }
+        rng = np.random.default_rng(42)
+
+        nrows, ncols = fp.axs.shape
+        for r_i in range(nrows):
+            for c_i in range(ncols):
+                ax = fp.axs[r_i, c_i]
+                nd = fp.name_dicts[r_i, c_i]
+                if nd is None or not ax.get_visible():
+                    continue
+                mask = np.ones(len(df), dtype=bool)
+                for k, v in nd.items():
+                    mask &= df[k].values == v
+                pdf = df.loc[mask]
+
+                if grouped_x_by_tier:
+                    tier_order = _ordered_unique(
+                        df["cache_tier"].values, "cache_tier", active_caches
+                    )
+                    n_topo = max(1, len(topo_order))
+                    group_w = 0.78 / n_topo
+                    for t_i, t_name in enumerate(topo_order):
+                        offsets = (
+                            np.arange(len(tier_order), dtype=np.float64)
+                            + (t_i - 0.5 * (n_topo - 1)) * group_w
+                        )
+                        groups = [
+                            pdf.loc[
+                                (pdf["cache_tier"] == tier)
+                                & (pdf["topology_class"] == t_name),
+                                y,
+                            ].to_numpy(dtype=np.float64)
+                            for tier in tier_order
+                        ]
+                        _draw_distribution_groups(
+                            ax,
+                            offsets,
+                            groups,
+                            [topo_colors[t_name]] * len(tier_order),
+                            style,
+                            group_w * 0.9,
+                            rng,
+                        )
+                    ax.set_xticks(np.arange(len(tier_order)))
+                    ax.set_xticklabels(
+                        tier_order, rotation=20, ha="right", fontsize="small"
+                    )
+                    if r_i == 0 and c_i == 0:
+                        handles = [
+                            plt.Line2D(
+                                [0],
+                                [0],
+                                marker="o",
+                                linestyle="",
+                                color=topo_colors[t],
+                                label=t,
+                            )
+                            for t in topo_order
+                        ]
+                        ax.legend(handles=handles, title="Topology", fontsize="x-small")
+                else:
+                    positions = np.arange(len(topo_order), dtype=np.float64)
+                    groups = [
+                        pdf.loc[pdf["topology_class"] == t_name, y].to_numpy(
+                            dtype=np.float64
+                        )
+                        for t_name in topo_order
+                    ]
+                    colors = [topo_colors[t_name] for t_name in topo_order]
+                    _draw_distribution_groups(
+                        ax, positions, groups, colors, style, 0.72, rng
+                    )
+                    ax.set_xticks(positions)
+                    rotate = (
+                        30
+                        if len(topo_order) > 3 or max(map(len, topo_order)) > 10
+                        else 0
+                    )
+                    ax.set_xticklabels(
+                        topo_order,
+                        rotation=rotate,
+                        ha="right" if rotate else "center",
+                        fontsize="small",
+                    )
+
+                if resolved_yscale:
+                    ax.set_yscale(resolved_yscale)
+                if base_meta is not None:
+                    ax.axhline(
+                        float(base_meta["ref"]),
+                        color="0.25",
+                        linestyle=":",
+                        linewidth=1.1,
+                        zorder=2,
+                    )
+                ax.grid(True, axis="y", alpha=0.25)
+                if c_i == 0:
+                    ax.set_ylabel(y_label)
+
+        fp.fig.tight_layout(rect=[0, 0, 1, 0.94] if isinstance(ds, XRGroup) else None)
+        return fp
+
+    return _iter_and_plot(
+        ds, _plot, save, col=eff_col, row=eff_row, caches=active_caches
+    )
 
 
 if __name__ == "__main__":
