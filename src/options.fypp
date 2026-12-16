@@ -13,7 +13,7 @@ module options_m
    type, public :: options_t
 
       !< Number of iterations that are timed
-      integer :: it = 5
+      integer :: it = -10
       !< Number of iterations per timing
       integer :: it_per_timing = 2
       !< Number of iterations that are *not* timed

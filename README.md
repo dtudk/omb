@@ -282,6 +282,64 @@ call it with `omb-driver -Ddomains threads` which will make all threads
 a place.
 
 
+### Querying system sizes, domains, and frequencies (`omb-sysinfo`)
+
+The `omb-sysinfo` driver extracts cache sizes, CPU domain separations
+(including hybrid core types and sub-domains), and CPU frequency bounds using
+`lscpu` and Linux `sysfs` — system-wide, per domain (`--domain`), or per
+CPU/cpuset (`--cpus`).
+
+All collections are referenced strictly by 1-based linear index starting
+closest to the CPU (no architecture-specific names; `L<n>[d|i]` is additionally
+allowed for caches):
+- **Caches (`1 .. --ncaches`)**: `1` is the closest `Data`/`Unified` cache
+  (`Instruction` excluded unless `--type Instruction` or `--type all` is passed).
+  When CPUs in the queried set have different cache sizes, single-instance
+  (`one`) returns the **maximum** size (`--min` returns the minimum, `--all`
+  returns the combined capacity of unique cache instances reachable by those CPUs).
+- **Domains (`1 .. --ndomains`)**: `1` is the finest distinct domain closest to
+  the CPU (physical cores) and `N` is the coarsest (all CPUs). Within any domain
+  level `d`, partitions are indexed `1 .. --domain-count <d>` ordered by lowest
+  CPU ID (partition `1` always encompasses CPU 0).
+
+```shell
+# Summary tables
+$> omb-sysinfo
+$> omb-sysinfo --caches
+$> omb-sysinfo --domains
+
+# Query per CPU or per domain partition (--cpus / --domain D:P)
+$> omb-sysinfo --cpus 0 --cache 1 --cache 2 --max-mhz
+$> omb-sysinfo --cpus 4 --cache 1 --cache 2 --max-mhz
+$> omb-sysinfo --domain 3:2 --caches
+$> omb-sysinfo --domain 3 --cache 1
+
+# Explicit L1d / L1i cache lookup when needed
+$> omb-sysinfo --cache L1d
+$> omb-sysinfo --cache L1i
+
+# Linear loops (CLI)
+$> for d in $(seq 1 $(omb-sysinfo --ndomains)); do
+     echo "domain $d ($(omb-sysinfo --domain-count $d) parts): $(omb-sysinfo --domain $d --cores-per-domain 1 --omp-places)"
+   done
+
+# Benchmark 2 cores across domain level 2 (first sub-domain above cores)
+$> OMP_NUM_THREADS=2 OMP_PLACES="$(omb-sysinfo --domain 2 --cores-per-domain 1 --omp-places)" omb-driver
+
+# Export shell variables (add --allowed-cpus inside Slurm/cpuset jobs)
+$> eval "$(omb-sysinfo --shell)"
+
+# Or source as a Bash function library (requires Bash >= 4.0)
+$> source omb-sysinfo
+$> for ((p = 1; p <= $(omb_sysinfo_domain_count 3); p++)); do
+     cpus=$(omb_sysinfo_domain_part 3 "$p")
+     echo "part $p ($cpus): L1=$(omb_sysinfo_cache 1 one "" "$cpus") L2=$(omb_sysinfo_cache 2 one "" "$cpus") max=$(omb_sysinfo_max_mhz "$cpus")MHz"
+   done
+```
+
+Run `omb-sysinfo --help` for the full list of options.
+
+
 
 ### Implementation remarks
 

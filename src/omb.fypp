@@ -26,7 +26,9 @@ program main
    ! behind for fortran compilers.
    use timing_m, only: timing_initialize
    #:if defined("OMB_TIMING_SYSTEM_CLOCK")
-      use timing_m, only: timing_get_sys_tick
+      use timing_m, only: timing_get_calc_tick_sys
+   #:else
+      use timing_m, only: timing_get_calc_tick_omp
    #:endif
    use options_m
    use results_m, only: results_t
@@ -72,23 +74,8 @@ program main
 
    type(info_env_t) :: info_env
 
-   ! Define some default boundaries
-   real(real64), parameter :: options_mem_boundaires(5) = [ &
-                              0.0625_real64, &
-                              1._real64, &
-                              5._real64, &
-                              10._real64, &
-                              50._real64]
-   integer, parameter :: options_warmup(5) = [ &
-                         1000, &
-                         100, &
-                         10, &
-                         1, &
-                         1]
-
    logical :: option_set_it = .false.
    logical :: option_set_it_per_timing = .false.
-   logical :: option_set_warmup = .false.
    logical :: show_help = .false.
 
    integer :: rank_mpi = 0
@@ -366,7 +353,6 @@ program main
 
          case ("-warmup")
 
-            option_set_warmup = .true.
             if (iarg >= nargs) then
                write (ERROR_UNIT, *) "Too few arguments, --warmup has no argument"
                stop 3
@@ -707,81 +693,71 @@ program main
          call kernel%init(results%info%N(1), options%num_threads)
       end select
 
-      ! At this point we should have:
-      ! n == elements along the distributed array dimension (<= big_n)
-      ! OpenMP information
-      if (info_env%show) then
-
-         call print_debug()
-         #:if defined('OMB_MPI')
-            call show_info_mpi()
-         #:else
-            call show_info_omp()
-         #:endif
-
-      else if (.not. options%dryrun) then ! only run in this case
+      if (.not. options%dryrun) then
 
          if (.not. options%test) then
-            ! For very small arrays, we should do more iterations to correctly
-            ! capture minute timings.
-            ! In the following we'll try
-            ! So depends on whether the option has been set
-            block
-               integer :: ib, nb, n_halved
-               type(results_t) :: small
-               integer :: old_it, old_warmup_it
+            ! For small arrays, run multiple iterations per timing window to
+            ! ensure the timed duration is well above timer and wrapper overhead.
+            if (.not. option_set_it_per_timing) then
+               option_set_it_per_timing = .true.
 
-               if (.not. option_set_it_per_timing) then
-                  option_set_it_per_timing = .true.
+               block
+                  real(real64), parameter :: TARGET_TIME = 5.e-3_real64
+                  real(real64), parameter :: PROBE_TIME = 1.e-3_real64
+                  integer, parameter :: MAX_IT_PER_TIMING = 10000000
 
-                  ! Create a smaller one
-                  small%info = results%info
-                  ! We do not want to create timings for GB's of arrays
-                  ! Instead, we reduce the arrays to <10MB, and then estimate
-                  ! that the timings scales linearly... I know, bad, but
-                  ! easier than trying to find defaults that scales to all
-                  ! different archs.
-                  n_halved = 0
-                  do while (small%info%MB() > 10._real64 .and. small%info%N(1) > 1)
-                     small%info%N(1) = max(1_${OMB_INT_KIND}$, small%info%N(1)/2)
-                     n_halved = n_halved + 1
-                  end do
+                  type(results_t) :: probe
+                  integer :: old_it, old_warmup_it
+                  integer :: probe_it
+                  real(real64) :: tick, elapsed, est_time, est_it
 
-                  ! For arrays smaller than 20 MB, we do a single off timing
-                  ! time the small memories.
-                  ! bump it up to more iterations for small memory footprints
+                  probe%info = results%info
                   old_it = options%it
                   old_warmup_it = options%warmup_it
+
+                  ! Probe the actual input array size by doubling iterations
+                  ! until the measured cycle reaches PROBE_TIME (1 ms).
                   options%it = 1
                   options%warmup_it = 1
-                  options%it_per_timing = 1
-                  call small%allocate(1)
-                  call benchmark(small%info%N(1), options, small)
+                  call probe%allocate(1)
 
-                  ! Restore the old timings
+                  probe_it = 1
+                  do
+                     options%it_per_timing = probe_it
+                     call benchmark(results%info%N(1), options, probe)
+                     elapsed = probe%times(1)*probe_it
+                     if (elapsed >= PROBE_TIME .or. probe_it >= MAX_IT_PER_TIMING) exit
+                     if (probe_it > MAX_IT_PER_TIMING/2) then
+                        probe_it = MAX_IT_PER_TIMING
+                        ! we need to time for the new probe_it because of the
+                        ! next lines.
+                     else
+                        probe_it = probe_it*2
+                     end if
+                  end do
+
+                  ! Restore the original options
                   options%it = old_it
                   options%warmup_it = old_warmup_it
 
-                  ! the aimed timing should be 100 ms per timing cycle
-                  block
-                     real(real64) :: tick, est_time, est_it
-                     #:if defined("OMB_TIMING_SYSTEM_CLOCK")
-                        tick = timing_get_sys_tick()
-                     #:else
-                        tick = omp_get_wtick()
-                     #:endif
-                     est_time = max(small%times(1), tick)*(2._real64**n_halved)
-                     if (est_time > 0._real64) then
-                        est_it = 100.e-3_real64/est_time
-                        if (est_it >= real(huge(old_it), real64)) then
-                           options%it_per_timing = huge(old_it)
-                        else
-                           options%it_per_timing = max(1, ceiling(est_it))
-                        end if
+                  ! Target TARGET_TIME (5 ms) per timing cycle
+                  #:if defined("OMB_TIMING_SYSTEM_CLOCK")
+                     tick = timing_get_calc_tick_sys()
+                  #:else
+                     tick = timing_get_calc_tick_omp()
+                  #:endif
+                  est_time = max(elapsed, tick)/probe_it
+                  if (est_time > 0._real64) then
+                     est_it = TARGET_TIME/est_time
+                     if (est_it >= real(MAX_IT_PER_TIMING, real64)) then
+                        options%it_per_timing = MAX_IT_PER_TIMING
                      else
-                        options%it_per_timing = 10000
+                        options%it_per_timing = max(1, ceiling(est_it))
                      end if
-                  end block
+                  else
+                     options%it_per_timing = 1000
+                  end if
+
                   #:if defined('OMB_MPI')
                      if (size_mpi > 1) then
                         old_it = options%it_per_timing
@@ -790,21 +766,9 @@ program main
                      end if
                   #:endif
 
-                  call small%deallocate()
-               end if
-
-               nb = size(options_mem_boundaires)
-               do ib = 1, nb
-                  if (results%info%MB() <= options_mem_boundaires(ib) .or. ib == nb) then
-                     if (.not. option_set_warmup) &
-                        options%warmup_it = options_warmup(ib)
-
-                     ! Exit so we don't check the later ones!
-                     exit
-                  end if
-               end do
-
-            end block
+                  call probe%deallocate()
+               end block
+            end if
 
             ! Forcefully update so we always do at least 2 timing iterations
             if (options%it < 0) then
@@ -834,7 +798,22 @@ program main
             options%it_per_timing = 1
          end if
 
-         call print_debug()
+      end if
+
+      call print_debug()
+
+      ! At this point we should have:
+      ! n == elements along the distributed array dimension (<= big_n)
+      ! OpenMP information
+      if (info_env%show) then
+
+         #:if defined('OMB_MPI')
+            call show_info_mpi()
+         #:else
+            call show_info_omp()
+         #:endif
+
+      else if (.not. options%dryrun) then ! only run in this case
 
          ! Allocate the timings
          call results%allocate(options%it)
@@ -1026,7 +1005,7 @@ contains
       write (OUTPUT_UNIT, debug_fmt_i) "dtype_size [b]", results%info%bits
       write (OUTPUT_UNIT, debug_fmt_i) "dtype_size [B]", nint(results%info%element_bytes(), int32)
       write (OUTPUT_UNIT, debug_fmt_a) "method", trim(method_str)
-      write (OUTPUT_UNIT, debug_fmt_i) "iterations", options%it*options%it_per_timing
+      write (OUTPUT_UNIT, debug_fmt_i) "iterations", int(options%it, int64)*int(options%it_per_timing, int64)
       write (OUTPUT_UNIT, debug_fmt_i) "timing_iterations", options%it
       write (OUTPUT_UNIT, debug_fmt_i) "iterations_per_timing", options%it_per_timing
       write (OUTPUT_UNIT, debug_fmt_i) "warmup_iterations", options%warmup_it
@@ -1160,7 +1139,7 @@ contains
       write (OUTPUT_UNIT, fmt_oa) "      The internal iterations will be it/it-per-timing such that"
       write (OUTPUT_UNIT, fmt_oa) "        it*it-per-timing is as close to the requested value as possible."
       write (OUTPUT_UNIT, fmt_opt_a) "it-per-timing", "how many iterations are done per timing"
-      write (OUTPUT_UNIT, fmt_oa) "Default is X iterations per timing such that the timing is ~100 ms."
+      write (OUTPUT_UNIT, fmt_oa) "Default is X iterations per timing such that the timing is ~5 ms."
       write (OUTPUT_UNIT, fmt_nl)
       write (OUTPUT_UNIT, fmt_oa) "-it/it-per-timing examples:"
       write (OUTPUT_UNIT, fmt_oa) "    ... -it-per-timing 250 -> at least 2*250 iterations"
@@ -1185,7 +1164,7 @@ contains
 
       write (OUTPUT_UNIT, fmt_opt_a) "warmup", "how many warm-up iterations are done before timing"
       write (OUTPUT_UNIT, fmt_oa) "A parallel do construct will be used, regardless of kernel."
-      write (OUTPUT_UNIT, fmt_oa) "Default is 1000<64kB, 100<1MB, 10<5MB else 1."
+      write (OUTPUT_UNIT, fmt_oa) "Default is 2."
       write (OUTPUT_UNIT, fmt_nl)
 
       write (OUTPUT_UNIT, fmt_opt_a) "padding", "(alias for offset)"
@@ -1231,7 +1210,7 @@ contains
       write (OUTPUT_UNIT, fmt_nl) "Notes:"
       write (OUTPUT_UNIT, fmt_nl) "If OMP_SCHEDULE is unset, it will default to OMP_SCHEDULE=static,0"
       write (OUTPUT_UNIT, fmt_nl) "Generally you want to choose --it and --it-per-timing"
-      write (OUTPUT_UNIT, fmt_nl) "such that the timings reported TIMES it-per-timing is ~1e-3 s."
+      write (OUTPUT_UNIT, fmt_nl) "such that the timings reported TIMES it-per-timing is ~5e-3 s."
       write (OUTPUT_UNIT, fmt_nl) "This will ensure a sufficient accuracy to determine a proper bandwidth."
       write (OUTPUT_UNIT, fmt_nl) "This is primarily a concern for small array sizes."
 
