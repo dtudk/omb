@@ -90,7 +90,7 @@ readonly _prefix_debug="omb-debug:"
 # Variable used for regexp of the place_proc_ids
 # It will be used to extract the placement ID's of
 # the processors.
-readonly PLACE_PROC_IDS_RE="omp \[([ 0-9]*)\] place_proc_ids[ ]*:[ ]*(.*)"
+readonly PLACE_PROC_IDS_RE="omp \[p=([ 0-9]+)\] place_proc_ids[ ]*:[ ]*(.*)"
 
 # Driver for creating comprehensive benchmarks.
 if [ -z "$OMB_EXE" ]; then
@@ -258,8 +258,10 @@ function get_env {
   case $1 in
     -num-threads)
       # Retrieve total number of threads that this test should encompass
+      # Use max_threads since -env may clamp num_threads to num_places when
+      # sampling per-place tick precision.
 
-      var=$(grep "^omp num_threads[[:space:]]" "$file")
+      var=$(grep "^omp max_threads[[:space:]]" "$file")
       var=${var##*:}
       var=${var// /}
       ;;
@@ -281,7 +283,7 @@ function get_env {
       #   var[1]=3,4
 
       local _matched_lines
-      _matched_lines=$(grep -e "^omp \[[ 0-9]*\] place_proc_ids" "$file")
+      _matched_lines=$(grep -E "^omp \[p=[ 0-9]+\] place_proc_ids" "$file")
       if [[ -n "$_matched_lines" ]]; then
         while IFS= read -r omp_place_proc_ids
         do
@@ -362,9 +364,9 @@ _debug_array domains_place_proc_ids "Processor ID's per domain (irrespective of 
 
 # Get information on the user-requested allowed places.
 # An example line looks something like this:
-# omp [1] place_proc_ids  : 0,2,4
-# - [1] == 2nd place specification
-# - 0 2 4 == the 2nd place consists of either of these core IDs
+# omp [p=1] place_proc_ids  : 0,2,4
+# - [p=1] == 2nd place specification
+# - 0,2,4 == the 2nd place consists of either of these core IDs
 # In this case the read proc id's and num-places are with respect
 # to the user defined OMP_PLACES
 get_env place_proc_ids "$tmpplaces" -place-proc-ids
