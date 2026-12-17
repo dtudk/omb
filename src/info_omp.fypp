@@ -112,6 +112,7 @@ contains
          omp_get_wtick()*1e9
       write (OUTPUT_UNIT, FMT_EN) "calc_omp_tick [ns]", &
          timing_get_calc_tick_omp()*1e9
+      flush OUTPUT_UNIT
 
 !$omp parallel default(private)
 !$omp single
@@ -119,6 +120,7 @@ contains
       write (OUTPUT_UNIT, FMT_i) "num_threads", omp_get_num_threads()
       write (OUTPUT_UNIT, FMT_i) "thread_limit", omp_get_thread_limit()
       write (OUTPUT_UNIT, FMT_i) "num_procs", omp_get_num_procs()
+      flush OUTPUT_UNIT
 !$omp end single
 
       thread = omp_get_thread_num()
@@ -145,9 +147,9 @@ contains
                write (OUTPUT_UNIT, FMT_T_da) "wtick", io_thread, i, wtick*1e3, "ms"
             end if
 
+            flush OUTPUT_UNIT
          end if
 !$omp barrier
-         flush OUTPUT_UNIT
 
       end do
 !$omp end parallel
@@ -292,9 +294,9 @@ contains
             ! get this thread information
             call print_info_omp_partitions()
 
+            flush OUTPUT_UNIT
          end if
 !$omp barrier
-         flush OUTPUT_UNIT
       end do
 
 !$omp end parallel
@@ -440,6 +442,7 @@ contains
             write (OUTPUT_UNIT, FMT_i) "max_teams", omp_get_max_teams()
             write (OUTPUT_UNIT, FMT_i) "teams_thread_limit", omp_get_teams_thread_limit()
          end if
+         flush OUTPUT_UNIT
 
          ! Use the parallel construct in the team construct
          ! to synchronize threads within each team.
@@ -466,18 +469,18 @@ contains
 
             end do
 
+            flush OUTPUT_UNIT
          end if
 !$omp barrier
-         flush OUTPUT_UNIT
 
          do io_thread = 0, threads - 1
             if (io_thread == thread) then
 
                call print_info_omp_place(team=team)
 
+               flush OUTPUT_UNIT
             end if
 !$omp barrier
-            flush OUTPUT_UNIT
          end do
 
 !$omp end parallel

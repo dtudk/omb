@@ -302,8 +302,7 @@ contains
                            a(i) = b(i)
                         end do
 !$omp end taskloop
-!$omp end single nowait
-!$omp taskwait
+!$omp end single
                      end do
 
                      @:TYPE_IS(kernel_taskloop_simd_t)
@@ -314,8 +313,7 @@ contains
                            a(i) = b(i)
                         end do
 !$omp end taskloop simd
-!$omp end single nowait
-!$omp taskwait
+!$omp end single
                      end do
                   #:endif
 

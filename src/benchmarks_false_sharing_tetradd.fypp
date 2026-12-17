@@ -203,12 +203,14 @@ contains
                      do i = 1, n
                         a(id, i) = b(id, i) + c(id, i)*d(id, i)
                      end do
+!$omp barrier
                   end do
 
                   @:TYPE_IS(kernel_workshare_t)
 
                   do it_sub = 1, options%it_per_timing
                      a(id, 1:n) = b(id, 1:n) + c(id, 1:n)*d(id, 1:n)
+!$omp barrier
                   end do
 
                class default
