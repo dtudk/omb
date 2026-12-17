@@ -28,32 +28,28 @@ module info_omp_m
 
    ! If you ever have more places than 256 (threads etc.)
    ! then bump up the values below
-   character(len=*), parameter :: FMT_OMB_I = "('omb ',a,t40,':',256(tr1,i0))"
    character(len=*), parameter :: FMT_OMB_A = "('omb ',a,t40,':',tr1,a)"
    character(len=*), parameter :: FMT_SYS_I = "('sys ',a,t40,':',256(tr1,i0))"
-   character(len=*), parameter :: FMT_SYS_A = "('sys ',a,t40,':',tr1,a)"
-   character(len=*), parameter :: FMT_SYS_E = "('sys ',a,t40,':',256(tr1,e0.10))"
-   character(len=*), parameter :: FMT_SYS_ES = "('sys ',a,t40,':',256(tr1,es0.10))"
    character(len=*), parameter :: FMT_SYS_EN = "('sys ',a,t40,':',256(tr1,en0.10))"
+   character(len=*), parameter :: FMT_SYS_ENA = "('sys ',a,t40,':',tr1,en0.10,tr1,a)"
+   character(len=*), parameter :: FMT_SYS_TP_ENA = "('sys [t=',i0,',p=',i0,']',tr1,a,t40,':',tr1,en0.10,tr1,a)"
+
    character(len=*), parameter :: FMT_I = "('omp ',a,t40,':',256(tr1,i0))"
-   character(len=*), parameter :: FMT_DA = "('omp ',a,t40,':',tr1,f0.10,tr1,a)"
-   character(len=*), parameter :: FMT_T_DA = "('omp ',a,tr1,'[thread=',i0,',place=',i0,']',t40,':',tr1,f0.10,tr1,a)"
-   character(len=*), parameter :: FMT_L = "('omp ',a,t40,':',256(tr1,l0))"
    character(len=*), parameter :: FMT_A = "('omp ',a,t40,':',256(tr1,a))"
-   character(len=*), parameter :: FMT_ES = "('omp ',a,t40,':',256(tr1,es0.10))"
-   character(len=*), parameter :: FMT_EN = "('omp ',a,t40,':',256(tr1,en0.10))"
-   character(len=*), parameter :: FMT_T_I = "('omp ','[',i0,']',tr1,a,t40,':',256(tr1,i0))"
-   character(len=*), parameter :: FMT_T_IDS = "('omp ','[',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
-   character(len=*), parameter :: FMT_T_A = "('omp ','[',i0,']',tr1,a,t40,':',256(tr1,a))"
+   character(len=*), parameter :: FMT_ENA = "('omp ',a,t40,':',tr1,en0.10,tr1,a)"
+   character(len=*), parameter :: FMT_P_I = "('omp [p=',i0,']',tr1,a,t40,':',256(tr1,i0))"
+   character(len=*), parameter :: FMT_P_IDS = "('omp [p=',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
+   character(len=*), parameter :: FMT_T_I = "('omp [t=',i0,']',tr1,a,t40,':',256(tr1,i0))"
+   character(len=*), parameter :: FMT_T_IDS = "('omp [t=',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
+   character(len=*), parameter :: FMT_T_A = "('omp [t=',i0,']',tr1,a,t40,':',256(tr1,a))"
+   character(len=*), parameter :: FMT_TP_ENA = "('omp [t=',i0,',p=',i0,']',tr1,a,t40,':',tr1,en0.10,tr1,a)"
+
    character(len=*), parameter :: FMT_TEAMS_I = "('omp team','[',i0,']',tr1,a,t40,':',256(tr1,i0))"
    character(len=*), parameter :: FMT_TEAMS_IDS = "('omp team','[',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
-   character(len=*), parameter :: FMT_TEAMS_I_I = &
-                                  "('omp team','[',i0,']',tr1,a,tr1,'[',i0,']',t40,':',256(tr1,i0))"
-   character(len=*), parameter :: FMT_TEAMS_I_IDS = &
-                                  "('omp team','[',i0,']',tr1,a,tr1,'[',i0,']',t40,':',tr1,256(i0,:,','))"
-   character(len=*), parameter :: FMT_TEAM_I = "('omp team','[',i0,',',i0,']',tr1,a,t40,':',256(tr1,i0))"
-   character(len=*), parameter :: FMT_TEAM_IDS = "('omp team','[',i0,',',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
-   character(len=*), parameter :: FMT_TEAM_A = "('omp team','[',i0,',',i0,']',tr1,a,t40,':',256(tr1,a))"
+   character(len=*), parameter :: FMT_TEAMS_P_IDS = &
+                                  "('omp team','[',i0,',p=',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
+   character(len=*), parameter :: FMT_TEAMS_T_IDS = &
+                                  "('omp team','[',i0,',t=',i0,']',tr1,a,t40,':',tr1,256(i0,:,','))"
 
 contains
 
@@ -88,14 +84,15 @@ contains
       write (OUTPUT_UNIT, FMT_SYS_EN) "system_clock_tick [ns]", &
          timing_get_sys_tick()*1e9
       write (OUTPUT_UNIT, FMT_SYS_I) "system_clock_max", timing_get_sys_max()
-      write (OUTPUT_UNIT, FMT_SYS_EN) "calc_sys_tick [ns]", &
-         timing_get_calc_tick_sys()*1e9
+      write (OUTPUT_UNIT, FMT_SYS_ENA) "calc_sys_tick", &
+         timing_get_calc_tick_sys()*1e9, "ns"
 
    end subroutine
 
    subroutine print_info_omp(info_env)
       use omp_lib, only: omp_get_wtick
       use timing_m, only: timing_get_calc_tick_omp
+      use timing_m, only: timing_get_calc_tick_sys
 
       type(info_env_t), intent(in) :: info_env
 
@@ -106,20 +103,37 @@ contains
       integer :: n, i
       integer :: thread, io_thread
       real(real64) :: wtick
+      integer :: max_threads, n_threads
 
       ! Generic information on the OpenMP environment
-      write (OUTPUT_UNIT, FMT_EN) "get_wtick [ns]", &
-         omp_get_wtick()*1e9
-      write (OUTPUT_UNIT, FMT_EN) "calc_omp_tick [ns]", &
-         timing_get_calc_tick_omp()*1e9
+      write (OUTPUT_UNIT, FMT_ENA) "get_wtick", &
+         omp_get_wtick()*1e9, "ns"
+      write (OUTPUT_UNIT, FMT_ENA) "calc_omp_tick", &
+         timing_get_calc_tick_omp()*1e9, "ns"
       flush OUTPUT_UNIT
 
-!$omp parallel default(private)
+      ! In case the user has specified the proc-bind we want to
+      ! launch as many threads as places to figure out timings etc.
+      ! for all thread placements.
+      ! So we will temporarily overwrite the number of threads.
+      ! Typically this is not allowed, but in certain cases it might work.
+!$omp parallel default(shared)
 !$omp single
-      write (OUTPUT_UNIT, FMT_i) "max_threads", omp_get_max_threads()
-      write (OUTPUT_UNIT, FMT_i) "num_threads", omp_get_num_threads()
-      write (OUTPUT_UNIT, FMT_i) "thread_limit", omp_get_thread_limit()
-      write (OUTPUT_UNIT, FMT_i) "num_procs", omp_get_num_procs()
+      max_threads = omp_get_max_threads()
+      n_threads = omp_get_num_threads()
+      n = omp_get_num_places()
+      if (0 < n .and. n <= max_threads) then
+         n_threads = n
+      end if
+!$omp end single
+!$omp end parallel
+
+!$omp parallel default(private) num_threads(n_threads)
+!$omp single
+      write (OUTPUT_UNIT, FMT_I) "max_threads", omp_get_max_threads()
+      write (OUTPUT_UNIT, FMT_I) "num_threads", omp_get_num_threads()
+      write (OUTPUT_UNIT, FMT_I) "thread_limit", omp_get_thread_limit()
+      write (OUTPUT_UNIT, FMT_I) "num_procs", omp_get_num_procs()
       flush OUTPUT_UNIT
 !$omp end single
 
@@ -131,21 +145,19 @@ contains
             ! The specification explicitly says that
             ! each thread can have its own tick value.
             wtick = omp_get_wtick()
+
             ! Since a thread can be placed different places, we here
             ! print the placement of the thread which, if un-bound, can
             ! be -1.
             ! If one wishes to know for all core-places, do something like:
             !   OMP_NUM_THREADS=#cores OMP_PLACES=cores(#cores)
             i = omp_get_place_num()
-            if (wtick < 1e-9_real64) then
-               write (OUTPUT_UNIT, FMT_T_da) "wtick", io_thread, i, wtick*1e12, "ps"
-            else if (wtick < 1e-6_real64) then
-               write (OUTPUT_UNIT, FMT_T_da) "wtick", io_thread, i, wtick*1e9, "ns"
-            else if (wtick < 1e-3_real64) then
-               write (OUTPUT_UNIT, FMT_T_da) "wtick", io_thread, i, wtick*1e6, "us"
-            else
-               write (OUTPUT_UNIT, FMT_T_da) "wtick", io_thread, i, wtick*1e3, "ms"
-            end if
+            write (OUTPUT_UNIT, FMT_TP_ENA) thread, i, "get_wtick", &
+               omp_get_wtick()*1e9, "ns"
+            write (OUTPUT_UNIT, FMT_TP_ENA) thread, i, "calc_omp_tick", &
+               timing_get_calc_tick_omp()*1e9, "ns"
+            write (OUTPUT_UNIT, FMT_SYS_TP_ENA) thread, i, "calc_sys_tick", &
+               timing_get_calc_tick_sys()*1e9, "ns"
 
             flush OUTPUT_UNIT
          end if
@@ -183,35 +195,35 @@ contains
          write (ERROR_UNIT, '(a,tr1,i0,tr1,a)') "Affinity format size is not big enough", n
          stop 101
       end if
-      write (OUTPUT_UNIT, FMT_a) "affinity_format", trim(adjustl(affinity_fmt))
+      write (OUTPUT_UNIT, FMT_A) "affinity_format", trim(adjustl(affinity_fmt))
 
       n = omp_capture_affinity(string, "%H")
       if (n > len(string)) then
          write (ERROR_UNIT, '(a,tr1,i0,tr1,a)') "Affinity format [%H] size is not big enough", n
          stop 101
       end if
-      write (OUTPUT_UNIT, FMT_a) "host", trim(adjustl(string))
+      write (OUTPUT_UNIT, FMT_A) "host", trim(adjustl(string))
 
       n = omp_capture_affinity(string, "%P")
       if (n > len(string)) then
          write (ERROR_UNIT, '(a,tr1,i0,tr1,a)') "Affinity format [%P] size is not big enough", n
          stop 101
       end if
-      write (OUTPUT_UNIT, FMT_a) "process_id", trim(adjustl(string))
+      write (OUTPUT_UNIT, FMT_A) "process_id", trim(adjustl(string))
 
 !$omp parallel default(private)
 
 !$omp single
 
       if (omp_get_dynamic()) then
-         write (OUTPUT_UNIT, FMT_a) "dynamic", "true"
+         write (OUTPUT_UNIT, FMT_A) "dynamic", "true"
       else
-         write (OUTPUT_UNIT, FMT_a) "dynamic", "false"
+         write (OUTPUT_UNIT, FMT_A) "dynamic", "false"
       end if
       if (omp_get_cancellation()) then
-         write (OUTPUT_UNIT, FMT_a) "cancellation", "true"
+         write (OUTPUT_UNIT, FMT_A) "cancellation", "true"
       else
-         write (OUTPUT_UNIT, FMT_a) "cancellation", "false"
+         write (OUTPUT_UNIT, FMT_A) "cancellation", "false"
       end if
 
       ! Sadly, nvfortran does not implement block
@@ -219,50 +231,50 @@ contains
       proc_bind = omp_get_proc_bind()
       select case (proc_bind)
       case (OMP_PROC_BIND_FALSE)
-         write (OUTPUT_UNIT, FMT_a) "proc_bind", "false"
+         write (OUTPUT_UNIT, FMT_A) "proc_bind", "false"
       case (OMP_PROC_BIND_TRUE)
-         write (OUTPUT_UNIT, FMT_a) "proc_bind", "true"
+         write (OUTPUT_UNIT, FMT_A) "proc_bind", "true"
          #:if defined("OMB_OMP_PROC_BIND_PRIMARY")
             case (OMP_PROC_BIND_PRIMARY)
          #:else
             case (OMP_PROC_BIND_MASTER)
          #:endif
-         write (OUTPUT_UNIT, FMT_a) "proc_bind", "primary"
+         write (OUTPUT_UNIT, FMT_A) "proc_bind", "primary"
       case (OMP_PROC_BIND_CLOSE)
-         write (OUTPUT_UNIT, FMT_a) "proc_bind", "close"
+         write (OUTPUT_UNIT, FMT_A) "proc_bind", "close"
       case (OMP_PROC_BIND_SPREAD)
-         write (OUTPUT_UNIT, FMT_a) "proc_bind", "spread"
+         write (OUTPUT_UNIT, FMT_A) "proc_bind", "spread"
       case default
-         write (OUTPUT_UNIT, FMT_i) "proc_bind", proc_bind
+         write (OUTPUT_UNIT, FMT_I) "proc_bind", proc_bind
       end select
 
       ! Write out scheduling information
       call omp_get_schedule(sched, chunk)
       select case (sched)
       case (OMP_SCHED_STATIC)
-         write (OUTPUT_UNIT, FMT_a) "schedule", "static"
+         write (OUTPUT_UNIT, FMT_A) "schedule", "static"
       case (OMP_SCHED_DYNAMIC)
-         write (OUTPUT_UNIT, FMT_a) "schedule", "dynamic"
+         write (OUTPUT_UNIT, FMT_A) "schedule", "dynamic"
       case (OMP_SCHED_GUIDED)
-         write (OUTPUT_UNIT, FMT_a) "schedule", "guided"
+         write (OUTPUT_UNIT, FMT_A) "schedule", "guided"
       case (OMP_SCHED_AUTO)
-         write (OUTPUT_UNIT, FMT_a) "schedule", "auto"
+         write (OUTPUT_UNIT, FMT_A) "schedule", "auto"
          !case ( OMP_SCHED_MONOTONIC )
-         !   write(OUTPUT_UNIT,FMT_a) "omp schedule", "monotonic"
+         !   write(OUTPUT_UNIT,FMT_A) "omp schedule", "monotonic"
       case default
-         write (OUTPUT_UNIT, FMT_i) "schedule", sched
+         write (OUTPUT_UNIT, FMT_I) "schedule", sched
       end select
-      write (OUTPUT_UNIT, FMT_i) "schedule_chunk", chunk
+      write (OUTPUT_UNIT, FMT_I) "schedule_chunk", chunk
 
-      write (OUTPUT_UNIT, FMT_a) "simdlen", "${SIMDLEN}$"
-      write (OUTPUT_UNIT, FMT_i) "max_task_priority", omp_get_max_task_priority()
+      write (OUTPUT_UNIT, FMT_A) "simdlen", "${SIMDLEN}$"
+      write (OUTPUT_UNIT, FMT_I) "max_task_priority", omp_get_max_task_priority()
 
       ! For >4.5 OpenMP
-      !write (OUTPUT_UNIT, FMT_i) "supported_active_levels", omp_get_supported_active_levels()
+      !write (OUTPUT_UNIT, FMT_I) "supported_active_levels", omp_get_supported_active_levels()
 
       flush OUTPUT_UNIT
 
-      write (OUTPUT_UNIT, FMT_i) "num_places", omp_get_num_places()
+      write (OUTPUT_UNIT, FMT_I) "num_places", omp_get_num_places()
       do i = 0, omp_get_num_places() - 1
 
          ! Since omp_place is not depending on the encapsulated environment
@@ -287,9 +299,9 @@ contains
       do io_thread = 0, omp_get_num_threads() - 1
          if (io_thread == thread) then
             n = omp_capture_affinity(string, "%i | %P")
-            write (OUTPUT_UNIT, FMT_t_a) thread, "thread_id | process_id", trim(adjustl(string))
+            write (OUTPUT_UNIT, FMT_T_A) thread, "thread_id | process_id", trim(adjustl(string))
             n = omp_capture_affinity(string, "%A")
-            write (OUTPUT_UNIT, FMT_t_a) thread, "affinity", trim(adjustl(string))
+            write (OUTPUT_UNIT, FMT_T_A) thread, "affinity", trim(adjustl(string))
 
             ! get this thread information
             call print_info_omp_partitions()
@@ -366,23 +378,23 @@ contains
       end if
 
       if (present(team) .and. present(place_id)) then
-         !write (OUTPUT_UNIT, FMT_teams_i_i) team, "place_num_procs", lplace_id, n
+         !write (OUTPUT_UNIT, FMT_TEAMS_I_I) team, "place_num_procs", lplace_id, n
          if (lplace_id >= 0) then
-            write (OUTPUT_UNIT, FMT_teams_i_ids) team, "place_proc_ids", &
-               lplace_id, proc_ids(1:n)
+            write (OUTPUT_UNIT, FMT_TEAMS_P_IDS) team, lplace_id, "place_proc_ids", &
+               proc_ids(1:n)
          end if
 
       else if (present(team)) then
          thread = omp_get_thread_num()
-         !write (OUTPUT_UNIT, FMT_team_i) team, thread, "place_num", lplace_id
-         !write (OUTPUT_UNIT, FMT_team_i) team, thread, "place_num_procs", n
+         !write (OUTPUT_UNIT, FMT_TEAM_I) team, thread, "place_num", lplace_id
+         !write (OUTPUT_UNIT, FMT_TEAM_I) team, thread, "place_num_procs", n
          if (lplace_id >= 0) &
-            write (OUTPUT_UNIT, FMT_team_ids) team, thread, "place_proc_ids", proc_ids(1:n)
+            write (OUTPUT_UNIT, FMT_TEAMS_T_IDS) team, thread, "place_proc_ids", proc_ids(1:n)
 
       else
-         write (OUTPUT_UNIT, FMT_t_i) lplace_id, "place_num_procs", n
+         write (OUTPUT_UNIT, FMT_P_I) lplace_id, "place_num_procs", n
          if (lplace_id >= 0) &
-            write (OUTPUT_UNIT, FMT_t_ids) lplace_id, "place_proc_ids", proc_ids(1:n)
+            write (OUTPUT_UNIT, FMT_P_IDS) lplace_id, "place_proc_ids", proc_ids(1:n)
 
       end if
 
@@ -403,12 +415,12 @@ contains
          end if
 
          if (present(team)) then
-            write (OUTPUT_UNIT, FMT_teams_i) team, "partition_num_places", n
-            write (OUTPUT_UNIT, FMT_teams_ids) team, "partition_place_nums", proc_ids(1:n)
+            write (OUTPUT_UNIT, FMT_TEAMS_I) team, "partition_num_places", n
+            write (OUTPUT_UNIT, FMT_TEAMS_IDS) team, "partition_place_nums", proc_ids(1:n)
          else
             thread = omp_get_thread_num()
-            write (OUTPUT_UNIT, FMT_t_i) thread, "partition_num_places", n
-            write (OUTPUT_UNIT, FMT_t_ids) thread, "partition_place_nums", proc_ids(1:n)
+            write (OUTPUT_UNIT, FMT_T_I) thread, "partition_num_places", n
+            write (OUTPUT_UNIT, FMT_T_IDS) thread, "partition_place_nums", proc_ids(1:n)
          end if
       #:endif
 
@@ -417,10 +429,10 @@ contains
    subroutine print_info_omp_devices()
 
       #:if defined("OMB_OMP_DEVICE")
-         write (OUTPUT_UNIT, FMT_i) "initial_device", omp_get_initial_device()
-         write (OUTPUT_UNIT, FMT_i) "num_devices", omp_get_num_devices()
-         write (OUTPUT_UNIT, FMT_i) "default_device", omp_get_default_device()
-         write (OUTPUT_UNIT, FMT_i) "device_num", omp_get_device_num()
+         write (OUTPUT_UNIT, FMT_I) "initial_device", omp_get_initial_device()
+         write (OUTPUT_UNIT, FMT_I) "num_devices", omp_get_num_devices()
+         write (OUTPUT_UNIT, FMT_I) "default_device", omp_get_default_device()
+         write (OUTPUT_UNIT, FMT_I) "device_num", omp_get_device_num()
       #:endif
    end subroutine
 
@@ -438,9 +450,9 @@ contains
          team = omp_get_team_num()
          if (team == 0) then
             ! OpenMP does not support cross-team barriers inside a teams construct
-            write (OUTPUT_UNIT, FMT_i) "num_teams", teams
-            write (OUTPUT_UNIT, FMT_i) "max_teams", omp_get_max_teams()
-            write (OUTPUT_UNIT, FMT_i) "teams_thread_limit", omp_get_teams_thread_limit()
+            write (OUTPUT_UNIT, FMT_I) "num_teams", teams
+            write (OUTPUT_UNIT, FMT_I) "max_teams", omp_get_max_teams()
+            write (OUTPUT_UNIT, FMT_I) "teams_thread_limit", omp_get_teams_thread_limit()
          end if
          flush OUTPUT_UNIT
 
@@ -455,7 +467,7 @@ contains
          thread = omp_get_thread_num()
 
          if (thread == 0) then
-            write (OUTPUT_UNIT, FMT_teams_i) team, "num_threads", threads
+            write (OUTPUT_UNIT, FMT_TEAMS_I) team, "num_threads", threads
 
             ! write out allowed partitions for this enclosing team
             call print_info_omp_partitions(team=team)
