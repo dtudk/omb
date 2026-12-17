@@ -112,82 +112,6 @@ contains
          timing_get_calc_tick_omp()*1e9, "ns"
       flush OUTPUT_UNIT
 
-      ! In case the user has specified the proc-bind we want to
-      ! launch as many threads as places to figure out timings etc.
-      ! for all thread placements.
-      ! So we will temporarily overwrite the number of threads.
-      ! Typically this is not allowed, but in certain cases it might work.
-!$omp parallel default(shared)
-!$omp single
-      max_threads = omp_get_max_threads()
-      n_threads = omp_get_num_threads()
-      n = omp_get_num_places()
-      if (0 < n .and. n <= max_threads) then
-         n_threads = n
-      end if
-!$omp end single
-!$omp end parallel
-
-!$omp parallel default(private) num_threads(n_threads)
-!$omp single
-      write (OUTPUT_UNIT, FMT_I) "max_threads", omp_get_max_threads()
-      write (OUTPUT_UNIT, FMT_I) "num_threads", omp_get_num_threads()
-      write (OUTPUT_UNIT, FMT_I) "thread_limit", omp_get_thread_limit()
-      write (OUTPUT_UNIT, FMT_I) "num_procs", omp_get_num_procs()
-      flush OUTPUT_UNIT
-!$omp end single
-
-      thread = omp_get_thread_num()
-      do io_thread = 0, omp_get_num_threads() - 1
-         if (thread == io_thread) then
-
-            ! Get information on the tick precision.
-            ! The specification explicitly says that
-            ! each thread can have its own tick value.
-            wtick = omp_get_wtick()
-
-            ! Since a thread can be placed different places, we here
-            ! print the placement of the thread which, if un-bound, can
-            ! be -1.
-            ! If one wishes to know for all core-places, do something like:
-            !   OMP_NUM_THREADS=#cores OMP_PLACES=cores(#cores)
-            i = omp_get_place_num()
-            write (OUTPUT_UNIT, FMT_TP_ENA) thread, i, "get_wtick", &
-               omp_get_wtick()*1e9, "ns"
-            write (OUTPUT_UNIT, FMT_TP_ENA) thread, i, "calc_omp_tick", &
-               timing_get_calc_tick_omp()*1e9, "ns"
-            write (OUTPUT_UNIT, FMT_SYS_TP_ENA) thread, i, "calc_sys_tick", &
-               timing_get_calc_tick_sys()*1e9, "ns"
-
-            flush OUTPUT_UNIT
-         end if
-!$omp barrier
-
-      end do
-!$omp end parallel
-
-      ! Print-certain env-vars
-      call print_info_env("OMP_ALLOCATOR")
-      call print_info_env("OMP_CANCELLATION")
-      call print_info_env("OMP_DEBUG")
-      call print_info_env("OMP_DEFAULT_DEVICE")
-      call print_info_env("OMP_DYNAMIC")
-      call print_info_env("OMP_MAX_ACTIVE_LEVELS")
-      call print_info_env("OMP_NESTED")
-      call print_info_env("OMP_NUM_THREADS")
-      call print_info_env("OMP_NUM_TEAMS")
-      call print_info_env("OMP_PLACES")
-      call print_info_env("OMP_PROC_BIND")
-      call print_info_env("OMP_SCHEDULE")
-      call print_info_env("OMP_STACKSIZE")
-      call print_info_env("OMP_TARGET_OFFLOAD")
-      call print_info_env("OMP_TEAMS_THREAD_LIMIT")
-      call print_info_env("OMP_THREAD_LIMIT")
-      call print_info_env("OMP_TOOL")
-      call print_info_env("OMP_WAIT_POLICY")
-      call print_info_env("GOMP_CPU_AFFINITY")
-      call print_info_env("KMP_AFFINITY")
-
       ! Print basic affinity information
       affinity_fmt = " "
       n = omp_get_affinity_format(affinity_fmt)
@@ -211,9 +135,29 @@ contains
       end if
       write (OUTPUT_UNIT, FMT_A) "process_id", trim(adjustl(string))
 
-!$omp parallel default(private)
+      ! In case the user has specified the proc-bind we want to
+      ! launch as many threads as places to figure out timings etc.
+      ! for all thread placements.
+      ! So we will temporarily overwrite the number of threads.
+      ! Typically this is not allowed, but in certain cases it might work.
+!$omp parallel default(shared)
+!$omp single
+      max_threads = omp_get_max_threads()
+      n_threads = omp_get_num_threads()
+      n = omp_get_num_places()
+      if (0 < n .and. n <= max_threads) then
+         n_threads = n
+      end if
+!$omp end single
+!$omp end parallel
+
+!$omp parallel default(private) num_threads(n_threads)
 
 !$omp single
+      write (OUTPUT_UNIT, FMT_I) "max_threads", omp_get_max_threads()
+      write (OUTPUT_UNIT, FMT_I) "num_threads", omp_get_num_threads()
+      write (OUTPUT_UNIT, FMT_I) "thread_limit", omp_get_thread_limit()
+      write (OUTPUT_UNIT, FMT_I) "num_procs", omp_get_num_procs()
 
       if (omp_get_dynamic()) then
          write (OUTPUT_UNIT, FMT_A) "dynamic", "true"
@@ -272,8 +216,6 @@ contains
       ! For >4.5 OpenMP
       !write (OUTPUT_UNIT, FMT_I) "supported_active_levels", omp_get_supported_active_levels()
 
-      flush OUTPUT_UNIT
-
       write (OUTPUT_UNIT, FMT_I) "num_places", omp_get_num_places()
       do i = 0, omp_get_num_places() - 1
 
@@ -283,7 +225,6 @@ contains
          call print_info_omp_place(i)
 
       end do
-      flush OUTPUT_UNIT
 
       call print_info_omp_devices()
 
@@ -306,6 +247,24 @@ contains
             ! get this thread information
             call print_info_omp_partitions()
 
+            ! Get information on the tick precision.
+            ! The specification explicitly says that
+            ! each thread can have its own tick value.
+            wtick = omp_get_wtick()
+
+            ! Since a thread can be placed different places, we here
+            ! print the placement of the thread which, if un-bound, can
+            ! be -1.
+            ! If one wishes to know for all core-places, do something like:
+            !   OMP_NUM_THREADS=#cores OMP_PLACES=cores(#cores)
+            i = omp_get_place_num()
+            write (OUTPUT_UNIT, FMT_TP_ENA) thread, i, "get_wtick", &
+               omp_get_wtick()*1e9, "ns"
+            write (OUTPUT_UNIT, FMT_TP_ENA) thread, i, "calc_omp_tick", &
+               timing_get_calc_tick_omp()*1e9, "ns"
+            write (OUTPUT_UNIT, FMT_SYS_TP_ENA) thread, i, "calc_sys_tick", &
+               timing_get_calc_tick_sys()*1e9, "ns"
+
             flush OUTPUT_UNIT
          end if
 !$omp barrier
@@ -325,6 +284,28 @@ contains
          #:endif
 
       end if
+
+      ! Print-certain env-vars
+      call print_info_env("OMP_ALLOCATOR")
+      call print_info_env("OMP_CANCELLATION")
+      call print_info_env("OMP_DEBUG")
+      call print_info_env("OMP_DEFAULT_DEVICE")
+      call print_info_env("OMP_DYNAMIC")
+      call print_info_env("OMP_MAX_ACTIVE_LEVELS")
+      call print_info_env("OMP_NESTED")
+      call print_info_env("OMP_NUM_THREADS")
+      call print_info_env("OMP_NUM_TEAMS")
+      call print_info_env("OMP_PLACES")
+      call print_info_env("OMP_PROC_BIND")
+      call print_info_env("OMP_SCHEDULE")
+      call print_info_env("OMP_STACKSIZE")
+      call print_info_env("OMP_TARGET_OFFLOAD")
+      call print_info_env("OMP_TEAMS_THREAD_LIMIT")
+      call print_info_env("OMP_THREAD_LIMIT")
+      call print_info_env("OMP_TOOL")
+      call print_info_env("OMP_WAIT_POLICY")
+      call print_info_env("GOMP_CPU_AFFINITY")
+      call print_info_env("KMP_AFFINITY")
 
    end subroutine
 
